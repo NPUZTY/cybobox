@@ -61,6 +61,8 @@
 ## 🛠️ 硬件配置一览
 
 <div align="center">
+  <img src="hardware/reference/PCB_3D_Render.png" alt="Cybobox 主机 R2.2 正反面与 MPU6050 安装 3D 渲染图" width="96%" />
+  <br/><br/>
   <img src="docs/images/schematic_overview.png" alt="Cybobox 主机 R2.2 四页原理图总览" width="96%" />
 </div>
 
