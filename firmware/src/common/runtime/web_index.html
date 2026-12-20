@@ -1,0 +1,967 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>赛博鱼缸主机 · 全息无线控制台</title>
+<style>
+:root{--bg:#050b11;--card:#0d1b28;--line:#224964;--cyan:#1eeaff;--green:#2ef7a4;--amber:#ffd166;--pink:#ff6b9e;--text:#f2faff;--muted:#a4c8dc}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+body{margin:0;background:radial-gradient(circle at 20% 0%,#0f273a 0%,var(--bg) 58%);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Helvetica Neue",sans-serif;padding:10px 12px 54px;font-size:15px;line-height:1.45}
+.wrap{max-width:720px;margin:0 auto;display:grid;gap:12px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:15px}
+.hdr{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px}
+.badge{font-size:12px;font-weight:600;color:var(--cyan);background:rgba(30,234,255,.14);border:1px solid rgba(30,234,255,.4);padding:4px 11px;border-radius:999px;word-break:break-all}
+.tabs{position:sticky;top:6px;z-index:20;display:grid;grid-template-columns:repeat(4,1fr);gap:5px;background:rgba(7,17,26,.92);backdrop-filter:blur(10px);border:1px solid var(--line);border-radius:15px;padding:5px}
+.tab-btn{min-height:42px;padding:6px 4px;border-radius:11px;border:none;background:transparent;color:var(--muted);font-size:13px;font-weight:600;cursor:pointer}
+.tab-btn.on{background:linear-gradient(135deg,#00d4ff,#00f2a9);color:#03131c;box-shadow:0 2px 12px rgba(0,212,255,.28)}
+.pane{display:none;gap:12px}
+.pane.on{display:grid}
+.pills{display:flex;flex-wrap:wrap;gap:7px;margin-top:10px}
+.pill{min-height:38px;padding:7px 12px;border-radius:999px;font-size:13px}
+.btns{display:flex;flex-wrap:wrap;gap:9px;margin-top:11px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(155px,1fr));gap:9px;margin-top:11px}
+button{min-height:44px;padding:9px 13px;border-radius:12px;border:none;font-size:14px;font-weight:600;cursor:pointer;transition:transform .08s,background .15s;display:inline-flex;align-items:center;justify-content:center;gap:5px}
+button:active{transform:scale(.97)}
+.bp{background:linear-gradient(135deg,#00d4ff,#00f2a9);color:#03131c}
+.bg{background:#12293b;color:#dcf9ff;border:1px solid var(--line)}
+.bg.on{background:rgba(30,234,255,.24);border-color:var(--cyan);color:#fff;box-shadow:0 0 14px rgba(30,234,255,.26)}
+input[type=text],input[type=password],input[type=number],select{width:100%;min-height:44px;padding:9px 12px;border-radius:12px;border:1px solid var(--line);background:#07121b;color:var(--text);margin:5px 0;font-size:16px}
+input[type=range]{width:100%;height:10px;accent-color:var(--cyan);margin:10px 0 6px;cursor:pointer}
+.drop{border:2px dashed #2a6382;border-radius:14px;padding:18px 12px;text-align:center;background:#08131d;cursor:pointer;margin:9px 0;font-size:14px;color:#d2f3ff}
+.bar{height:12px;background:#071018;border-radius:99px;overflow:hidden;border:1px solid var(--line);margin:10px 0}
+.fill{height:100%;width:0%;background:linear-gradient(90deg,var(--cyan),var(--green))}
+.alb-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(136px,1fr));gap:10px;margin-top:10px}
+.alb-card{background:#08141e;border:1px solid var(--line);border-radius:13px;padding:8px;display:flex;flex-direction:column;gap:6px}
+.alb-thumb{width:100%;aspect-ratio:4/3;object-fit:cover;border-radius:9px;background:#000;border:1px solid #19384d;display:block}
+.ctx-jump{margin-top:10px;width:100%;justify-content:space-between;padding:10px 14px;border:1px solid rgba(46,247,164,.45);background:rgba(46,247,164,.11);color:var(--green)}
+.dpad-wrap{display:flex;flex-direction:column;align-items:center;gap:8px;margin:12px 0 4px}
+.dpad{position:relative;width:184px;height:184px;border-radius:50%;background:radial-gradient(circle at 50% 45%,#133146 0%,#091926 70%,#06111a 100%);border:1.5px solid rgba(30,234,255,.36);box-shadow:0 8px 24px rgba(0,0,0,.42),inset 0 0 22px rgba(30,234,255,.12)}
+.dpad-dir{position:absolute;min-height:0;padding:0;border:none;background:transparent;color:#c9f6ff;font-size:12px;font-weight:700;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:1px;border-radius:16px;user-select:none}
+.dpad-dir:hover{background:rgba(30,234,255,.12);color:#fff}
+.dpad-dir:active{background:rgba(30,234,255,.26);transform:scale(.94)}
+.dpad-dir b{font-size:15px;line-height:1}
+.dpad-dir span{font-size:10px;color:var(--muted);font-weight:600}
+.dpad-up{top:8px;left:50%;transform:translateX(-50%);width:64px;height:46px}
+.dpad-up:active{transform:translateX(-50%) scale(.94)}
+.dpad-down{bottom:8px;left:50%;transform:translateX(-50%);width:64px;height:46px}
+.dpad-down:active{transform:translateX(-50%) scale(.94)}
+.dpad-left{left:8px;top:50%;transform:translateY(-50%);width:48px;height:66px}
+.dpad-left:active{transform:translateY(-50%) scale(.94)}
+.dpad-right{right:8px;top:50%;transform:translateY(-50%);width:48px;height:66px}
+.dpad-right:active{transform:translateY(-50%) scale(.94)}
+.dpad-ok{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);width:64px;height:64px;min-height:0;padding:0;border-radius:50%;background:linear-gradient(135deg,#00d4ff,#00f2a9);color:#03131c;font-size:15px;font-weight:800;box-shadow:0 0 18px rgba(0,229,255,.35),inset 0 1px 2px rgba(255,255,255,.45)}
+.dpad-ok:active{transform:translate(-50%,-50%) scale(.93)}
+@media (max-width:560px){
+  body{padding:8px 10px 56px}
+  .card{padding:14px 13px;border-radius:16px}
+  #appGrid{grid-template-columns:1fr!important;gap:8px}
+  #availGrid{grid-template-columns:1fr 1fr!important}
+  .btns{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+  .btns button{width:100%;margin:0}
+  .remote-hero{grid-template-columns:1fr!important}
+  #pwrBtns,#rotBtns{grid-template-columns:1fr}
+  .grid{grid-template-columns:1fr 1fr}
+  .alb-grid{grid-template-columns:1fr 1fr}
+}
+</style></head><body><div class="wrap">
+
+<div class="card hdr">
+  <div><b id="appName">赛博鱼缸主机</b> <span id="appVer" style="font-size:12px;color:var(--muted)"></span></div>
+  <div class="badge" id="netBadge">连接中...</div>
+</div>
+
+<div class="tabs">
+  <button class="tab-btn on" data-tab="remote" onclick="switchTab('remote')">🎛️ 遥控</button>
+  <button class="tab-btn" data-tab="store" onclick="switchTab('store')">🛠️ Lua工坊</button>
+  <button class="tab-btn" data-tab="content" onclick="switchTab('content')">🎨 内容</button>
+  <button class="tab-btn" data-tab="net" onclick="switchTab('net')">📶 网络</button>
+</div>
+
+<!-- ==================== TAB 1: 常用遥控 ==================== -->
+<div class="pane on" id="pane-remote">
+  <div class="card">
+    <div class="hdr">
+      <div style="font-size:14px;color:var(--cyan);font-weight:600">🎬 快捷切换当前全息场景</div>
+      <span id="curSceneTag" style="font-size:12px;color:var(--green)">--</span>
+    </div>
+    <div class="pills" id="quickApps"></div>
+    <button class="bg ctx-jump" id="ctxJumpBtn" style="display:none" onclick="jumpActiveSceneCfg()">
+      <span id="ctxJumpTxt">⚙️ 打开当前场景专属配置</span><span>→</span>
+    </button>
+  </div>
+
+  <div class="card">
+    <div style="font-size:14px;color:var(--cyan);font-weight:600">🎮 场景动态互动与轮盘遥控</div>
+    <div style="font-size:12px;color:var(--muted);margin-top:4px" id="imuLine">加载中...</div>
+    <div class="dpad-wrap">
+      <div class="dpad" aria-label="圆形五向遥控器">
+        <button class="dpad-dir dpad-up" onclick="act('joy','fwd')" title="前倾 / 进入"><b>▲</b><span>前倾</span></button>
+        <button class="dpad-dir dpad-left" onclick="act('joy','left')" title="左倾 / 上一个"><b>◀</b><span>左倾</span></button>
+        <button class="dpad-ok" onclick="act('joy','ok')" title="确认 / 主互动">OK</button>
+        <button class="dpad-dir dpad-right" onclick="act('joy','right')" title="右倾 / 下一个"><b>▶</b><span>右倾</span></button>
+        <button class="dpad-dir dpad-down" onclick="act('joy','back')" title="后倾 / 返回"><b>▼</b><span>后倾</span></button>
+      </div>
+      <div style="font-size:11.5px;color:var(--muted);text-align:center">轮盘态：左右切卡片 · 前倾/OK 进入 · 后倾返回 ｜ 场景态：左右倾切生态/车型/照片</div>
+    </div>
+    <div class="btns remote-hero">
+      <button class="bp" id="btnKnock" onclick="act('knock')">👆 轻敲互动 (1敲)</button>
+      <button class="bg" id="btnPrimary" onclick="act('primary')">⚡ 主互动 (单击SW/2敲)</button>
+      <button class="bg" id="btnSecondary" onclick="act('secondary')">🔀 切子模式 (双击SW/3敲)</button>
+    </div>
+    <div class="btns">
+      <button class="bg" onclick="act('home')">🎡 返回主轮盘</button>
+      <button class="bg" onclick="act('osd')">⚙️ 系统设置轮盘</button>
+      <button class="bg" onclick="act('zero')">🧭 归零Yaw航向</button>
+      <button class="bg" onclick="act('hud')">📊 硬件状态页</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <div style="font-size:14px;color:var(--cyan);font-weight:600">💡 显示、音量与省电设置 (自动掉电记忆)</div>
+    <div style="display:flex;align-items:center;justify-content:space-between;margin-top:10px;font-size:13px;color:var(--muted)">
+      <span>屏幕背光亮度</span><b id="briVal" style="color:var(--green)">80%</b>
+    </div>
+    <input type="range" id="briRange" min="10" max="100" step="5" value="80" oninput="briPreview(this.value)" onchange="setBri(this.value)">
+
+    <div style="display:flex;align-items:center;justify-content:space-between;margin-top:10px;font-size:13px;color:var(--muted)">
+      <span>交互音效音量</span>
+      <span style="display:flex;align-items:center;gap:8px">
+        <b id="volVal" style="color:var(--cyan)">70%</b>
+        <button class="bg" style="min-height:32px;padding:4px 10px;font-size:12px" onclick="act('beep')">🔔 试听</button>
+      </span>
+    </div>
+    <input type="range" id="volRange" min="0" max="100" step="10" value="60" oninput="volPreview(this.value)" onchange="setVol(this.value)">
+
+    <div class="btns" style="margin-top:8px">
+      <button class="bg" id="muteBtn" onclick="act('mute')">🔊 音效: 开启</button>
+      <button class="bg" id="dndBtn" onclick="act('dnd')">🌙 勿扰静音: 关</button>
+      <button class="bg" id="aslpBtn" style="grid-column:span 2" onclick="act('autosleep')">💤 30秒自动熄屏: 关 (默认常亮)</button>
+    </div>
+
+    <div style="font-size:12px;color:var(--muted);margin-top:12px">省电档位：</div>
+    <div class="btns" id="pwrBtns">
+      <button class="bg" data-pwr="0" onclick="setPwr(0)">⚡ 标准满血 (GDMA极速·常在线)</button>
+      <button class="bg" data-pwr="1" onclick="setPwr(1)">🌿 均衡省电 (35FPS·限亮60%)</button>
+      <button class="bg" data-pwr="2" onclick="setPwr(2)">🔋 超长续航 (24FPS·30秒熄屏)</button>
+    </div>
+
+    <div style="font-size:12px;color:var(--muted);margin-top:12px">屏幕光学方向 (适配直视 / 45°全息棱镜)：</div>
+    <div class="btns" id="rotBtns">
+      <button class="bg" data-rot="0" onclick="setRot(0)">💎 标准正像 (默认)</button>
+      <button class="bg" data-rot="1" onclick="setRot(1)">🪞 左右水平镜像</button>
+      <button class="bg" data-rot="2" onclick="setRot(2)">🙃 180° 旋转翻转</button>
+      <button class="bg" data-rot="3" onclick="setRot(3)">↕️ 上下垂直镜像</button>
+    </div>
+  </div>
+</div>
+
+<!-- ==================== TAB 2: Lua 动态应用商店 ==================== -->
+<div class="pane" id="pane-store">
+  <div class="card">
+    <div class="hdr">
+      <div style="font-size:14px;color:var(--cyan);font-weight:600">📦 主机已安装的动态 Lua 应用</div>
+      <span id="luaStat" style="font-size:12px;color:var(--green)">读取中...</span>
+    </div>
+    <div style="font-size:12px;color:var(--muted);margin-top:4px">独立驻留于 8MB PSRAM 与 FFat 闪存，无需重烧固件即可秒级安装、热更或卸载</div>
+    <div id="luaInstalledList" style="display:grid;gap:8px;margin-top:10px"></div>
+  </div>
+
+  <div class="card" id="luaWorkshopCard">
+    <div class="hdr">
+      <div style="font-size:14px;color:var(--cyan);font-weight:600">🛠️ Lua 在线热更工坊 (0.2 秒实时刷新主机屏幕)</div>
+      <button class="bg" style="min-height:32px;padding:4px 10px;font-size:12px" onclick="newLuaTemplate()">＋ 新建模板</button>
+    </div>
+    <div style="margin-top:8px">
+      <select id="luaTargetSel" onchange="selectLuaTarget(this.value)" style="margin:0;border-color:#265b78">
+        <option value="">➕ 独立动态 Lua 应用 (lua_*)</option>
+      </select>
+    </div>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-top:6px">
+      <input type="text" id="luaId" placeholder="ID (内置ID 或 lua_my3d)">
+      <input type="text" id="luaShort" placeholder="桌面简称 (如 全息魔方)">
+    </div>
+    <input type="text" id="luaFullName" placeholder="完整名称 (如 全息魔方 · Lua动态版)">
+    <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px">
+      <input type="text" id="luaKTip" placeholder="1敲提示">
+      <input type="text" id="luaPTip" placeholder="单击/2敲提示">
+      <input type="text" id="luaSTip" placeholder="双击/3敲提示">
+    </div>
+    <textarea id="luaCode" spellcheck="false" style="width:100%;height:230px;margin-top:6px;padding:10px;border-radius:12px;border:1px solid var(--line);background:#040a10;color:#9ef7ff;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px;line-height:1.45;resize:vertical" placeholder="-- 在此编写或修改 Lua 全息应用代码 (支持 gfx / holo.loft/tube/curve/poly3d / net.http_get / sfx / kv)"></textarea>
+    <div class="btns">
+      <button class="bp" onclick="pushLuaWorkshop(true)">⚡ 保存并秒级热刷新上机</button>
+      <button class="bg" onclick="document.getElementById('luaFileIn').click()">📂 导入 .lua</button>
+      <button class="bg" onclick="exportLuaFile()">📤 导出 .lua</button>
+    </div>
+    <input type="file" id="luaFileIn" accept=".lua,.txt" style="display:none" onchange="importLuaFile(this.files[0])">
+    <div id="luaMsg" style="font-size:12px;color:var(--green);margin-top:8px;word-break:break-all">支持内置应用同名热覆盖 · Holo3D 曲面建模 (loft/tube/curve/shell3d/poly3d/pool/moon) · 异步联网 (net.http_get/json_get/weather)</div>
+  </div>
+</div>
+
+<!-- ==================== TAB 3: 内容与应用 ==================== -->
+<div class="pane" id="pane-content">
+  <div class="card" id="albumCard" style="display:none">
+    <div class="hdr">
+      <div style="font-size:14px;color:var(--cyan);font-weight:600">🖼️ 全息电子相册 · 照片管理</div>
+      <span id="albumStat" style="font-size:12px;color:var(--muted)">0 张</span>
+    </div>
+    <div style="font-size:12px;color:var(--muted);margin-top:4px">选图后自动居中裁剪为 320×240 全息格式上传（支持多选，约可存 50 张；点「投屏」立即切到主机显示）</div>
+    <div class="drop" style="padding:14px" onclick="document.getElementById('albFile').click()">
+      📸 点击从手机相册选择照片上传
+      <input type="file" id="albFile" accept="image/*" multiple style="display:none" onchange="uploadAlbumFiles(this.files)">
+    </div>
+    <div id="albMsg" style="font-size:12px;color:var(--amber);margin-bottom:4px"></div>
+    <div id="albList" class="alb-grid"></div>
+  </div>
+
+  <div class="card" id="todoCard" style="display:none">
+    <div class="hdr">
+      <div style="font-size:14px;color:var(--green);font-weight:600">✅ 今日事项 · 全息待办便签</div>
+      <span id="todoStat" style="font-size:12px;color:var(--cyan)">0/0</span>
+    </div>
+    <div style="display:flex;gap:6px;margin-top:8px">
+      <input type="text" id="todoIn" placeholder="输入今日待办（如：喝水8杯、取快递）" style="margin:0;flex:1" onkeydown="if(event.key==='Enter')addTodo()">
+      <button class="bp" style="white-space:nowrap" onclick="addTodo()">＋ 添加</button>
+    </div>
+    <div id="todoList" style="margin-top:8px;display:flex;flex-direction:column;gap:7px"></div>
+    <div class="btns" style="margin-top:10px">
+      <button class="bg" onclick="clearTodo('done')">🧹 清空已完成</button>
+      <button class="bg" onclick="clearTodo('all')">🗑️ 清空全部</button>
+    </div>
+  </div>
+
+  <div class="card" id="aquaCard" style="display:none">
+    <div class="hdr">
+      <div style="font-size:14px;color:var(--green);font-weight:600">🐠 赛博鱼缸 · 四缸阵容与水草自定义</div>
+      <span id="aquaTotal" style="font-size:12px;color:var(--cyan)">鱼 0/12</span>
+    </div>
+    <div style="font-size:12px;color:var(--muted);margin-top:4px">每种鱼与水草设独立上限 · 保存后立即生效并掉电永久记忆</div>
+    <div class="btns" id="tankTabs"></div>
+    <div id="fishList" class="grid"></div>
+    <div id="plantWrap" style="margin-top:12px;padding-top:10px;border-top:1px dashed var(--line)">
+      <div class="hdr" style="margin-bottom:6px">
+        <span style="font-size:12px;color:var(--green)">🌿 深海缸动态水草</span>
+        <span id="plantTotal" style="font-size:12px;color:var(--cyan)">草 0/6</span>
+      </div>
+      <div id="plantList" class="grid"></div>
+    </div>
+    <div class="btns" style="margin-top:12px">
+      <button class="bp" style="flex:1" onclick="saveAquaCfg()">💾 保存并应用到该鱼缸</button>
+      <button class="bg" onclick="resetAquaCfg()">🔄 恢复本缸默认</button>
+    </div>
+    <div id="aquaMsg" style="font-size:12px;color:var(--amber);margin-top:6px"></div>
+  </div>
+
+  <div class="card" id="appCard" style="display:none">
+    <div class="hdr">
+      <div style="font-size:14px;color:var(--green);font-weight:600">🌟 主轮盘应用开关与状态重置 <span id="appQuota" style="font-size:12px;color:var(--cyan)"></span></div>
+    </div>
+    <div style="font-size:12px;color:var(--muted);margin-top:4px">切换应用永久保留记忆状态 · 点 🔄 重置单项初始状态 · 点 × 从轮盘隐藏</div>
+    <div class="grid" id="appGrid"></div>
+    <div id="availWrap" style="display:none;margin-top:12px;padding-top:10px;border-top:1px dashed var(--line)">
+      <div style="font-size:12px;color:var(--muted);margin-bottom:6px">📦 已隐藏应用（点击 + 重新放回主机桌面轮盘）</div>
+      <div class="grid" id="availGrid"></div>
+    </div>
+  </div>
+</div>
+
+<!-- ==================== TAB 3: 网络与固件 ==================== -->
+<div class="pane" id="pane-net">
+  <div class="card">
+    <div class="hdr">
+      <div style="font-size:14px;color:var(--cyan);font-weight:600">📶 2.4G Wi-Fi 多网络记忆与优先级</div>
+      <button class="bg" style="min-height:36px;padding:5px 11px;font-size:12px" onclick="scanWifi()">📡 扫描附近</button>
+    </div>
+    <div id="wifiList" style="margin-top:8px;display:flex;flex-direction:column;gap:7px"></div>
+    <div id="wifiScan" style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px"></div>
+    <input type="text" id="s" placeholder="2.4G Wi-Fi 名称 (SSID)" style="margin-top:8px">
+    <input type="password" id="p" placeholder="Wi-Fi 密码（无密码留空）">
+    <div class="btns" style="margin-top:6px">
+      <button class="bg" onclick="saveWifi(false)">＋ 仅加入记忆</button>
+      <button class="bp" onclick="saveWifi(true)">🔗 记忆并立即连接</button>
+    </div>
+    <div id="wifiMsg" style="font-size:12px;color:var(--muted);margin-top:6px">最多记忆 6 个局域网，开机按 #1→#6 优先级自动连接；无已知网络时自动开启热点 CyberAquarium-OTA (密码 12345678)</div>
+  </div>
+
+  <div class="card" id="weatherCard">
+    <div class="hdr">
+      <div style="font-size:14px;color:var(--cyan);font-weight:600">🌤️ 辉光管时钟 · 手机时间与温湿度同步记忆</div>
+      <span id="wStat" style="font-size:12px;color:var(--green)">--</span>
+    </div>
+    <button class="bp" style="width:100%;margin-top:8px" onclick="syncPhoneAll()">📱 一键同步手机时间 + 实时温湿度并永久记忆</button>
+    <div style="display:flex;gap:6px;margin-top:8px;flex-wrap:wrap">
+      <select id="wCity" style="flex:1;min-width:140px" onchange="syncWeather()">
+        <option value="">自动定位 (按当前IP)</option>
+        <option value="北京,39.9042,116.4074">北京</option>
+        <option value="上海,31.2304,121.4737">上海</option>
+        <option value="广州,23.1291,113.2644">广州</option>
+        <option value="深圳,22.5431,114.0579">深圳</option>
+        <option value="杭州,30.2741,120.1551">杭州</option>
+        <option value="成都,30.5728,104.0668">成都</option>
+        <option value="南京,32.0603,118.7969">南京</option>
+        <option value="武汉,30.5928,114.3055">武汉</option>
+        <option value="西安,34.3416,108.9398">西安</option>
+        <option value="重庆,29.5630,106.5516">重庆</option>
+        <option value="天津,39.0842,117.2009">天津</option>
+        <option value="苏州,31.2989,120.5853">苏州</option>
+        <option value="郑州,34.7466,113.6253">郑州</option>
+        <option value="长沙,28.2282,112.9388">长沙</option>
+        <option value="青岛,36.0671,120.3826">青岛</option>
+        <option value="厦门,24.4798,118.0894">厦门</option>
+        <option value="哈尔滨,45.8038,126.5350">哈尔滨</option>
+        <option value="沈阳,41.8057,123.4315">沈阳</option>
+        <option value="济南,36.6512,117.1201">济南</option>
+        <option value="合肥,31.8206,117.2272">合肥</option>
+        <option value="昆明,25.0389,102.7183">昆明</option>
+        <option value="福州,26.0745,119.2965">福州</option>
+        <option value="大连,38.9140,121.6147">大连</option>
+      </select>
+      <button class="bg" onclick="syncWeather()">🌐 联网刷新</button>
+    </div>
+    <div style="display:grid;grid-template-columns:1.2fr 1fr 1fr;gap:6px;margin-top:6px">
+      <select id="wCond">
+        <option value="sunny">☀️ 晴</option><option value="cloudy">⛅ 多云</option><option value="rain">🌧️ 雨</option><option value="snow">❄️ 雪</option>
+      </select>
+      <input type="number" id="wTemp" placeholder="温度°C">
+      <input type="number" id="wHum" placeholder="湿度%">
+    </div>
+    <button class="bg" style="width:100%;margin-top:6px" onclick="setWeatherManual()">💾 同步手机时间 + 保存上方温湿度记忆</button>
+    <div id="wMsg" style="font-size:12px;color:var(--muted);margin-top:6px">打开网页即自动同步手机时间并写入记忆；无外网时也可手动保存温湿度永久记忆</div>
+  </div>
+
+  <div class="card">
+    <div style="font-size:14px;color:var(--cyan);font-weight:600">📦 无线烧录固件 (OTA · 兼容 0x0 合并包与应用包)</div>
+    <div class="drop" onclick="document.getElementById('f').click()" id="dz">点击选择 .bin 固件包升级（永不擦除 Wi-Fi 与场景记忆）<input type="file" id="f" accept=".bin" style="display:none" onchange="pick(this.files[0])"></div>
+    <div class="bar"><div class="fill" id="bf"></div></div>
+    <button class="bp" id="ob" style="width:100%" onclick="ota()" disabled>开始无线烧录</button>
+    <div id="om" style="font-size:12px;color:var(--amber);margin-top:6px"></div>
+  </div>
+
+  <div class="card">
+    <div style="font-size:14px;color:var(--cyan);font-weight:600">🌐 局域网固定 IP 与设备信息</div>
+    <div id="devInfo" style="font-size:12px;color:var(--muted);margin:6px 0 8px;line-height:1.6">加载中...</div>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px">
+      <input type="text" id="sip" placeholder="固定 IP (留空=DHCP)">
+      <input type="text" id="sgw" placeholder="网关 (可留空)">
+      <input type="text" id="smask" placeholder="子网掩码">
+      <input type="text" id="sdns" placeholder="DNS">
+    </div>
+    <div class="btns">
+      <button class="bp" onclick="saveNet(false)">🔒 保存固定 IP 并重启</button>
+      <button class="bg" onclick="saveNet(true)">恢复自动 DHCP</button>
+    </div>
+    <div id="netMsg" style="font-size:12px;color:var(--amber);margin-top:6px"></div>
+  </div>
+</div>
+
+</div>
+<script>
+fetch('/api/time?ms='+Date.now(),{method:'POST'}).catch(()=>{});
+let file=null,briLockUntil=0,volLockUntil=0,netInit=false,curAppId='',aquaCfg=null,aquaSelTank=0,aquaFishDraft=[],aquaPlantDraft=[];
+
+function switchTab(id){
+  document.querySelectorAll('.tab-btn').forEach(b=>b.classList.toggle('on',b.dataset.tab===id));
+  document.querySelectorAll('.pane').forEach(p=>p.classList.toggle('on',p.id==='pane-'+id));
+}
+function jumpActiveSceneCfg(){
+  if(curAppId&&curAppId.startsWith('lua_')){
+    switchTab('store');
+    editLuaApp(curAppId);
+    return;
+  }
+  const map={aquarium:['content','aquaCard'],album:['content','albumCard'],todo:['content','todoCard'],nixie:['net','weatherCard']};
+  const t=map[curAppId];
+  if(!t)return;
+  switchTab(t[0]);
+  const el=document.getElementById(t[1]);
+  if(el)setTimeout(()=>el.scrollIntoView({behavior:'smooth',block:'start'}),60);
+}
+function renderApps(apps,activeIdx){
+  const card=document.getElementById('appCard'),grid=document.getElementById('appGrid'),
+        availWrap=document.getElementById('availWrap'),availGrid=document.getElementById('availGrid'),
+        quota=document.getElementById('appQuota'),quick=document.getElementById('quickApps');
+  if(!apps||apps.length<=1){card.style.display='none';return;}
+  card.style.display='block';
+  const enList=apps.filter(a=>a.enabled), offList=apps.filter(a=>!a.enabled);
+  quota.textContent=`(已启用 ${enList.length}/${apps.length})`;
+  quick.innerHTML=enList.map(a=>`<button class="bg pill ${a.idx===activeIdx?'on':''}" onclick="switchApp(${a.idx})">${a.name}</button>`).join('');
+  grid.innerHTML=enList.map((a,i)=>`<div style="display:flex;gap:5px">
+    <button class="bg ${a.idx===activeIdx?'on':''}" style="flex:1;padding:9px 10px;justify-content:flex-start;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" onclick="switchApp(${a.idx})">${i+1}. ${a.name}</button>
+    <button class="bg" style="padding:9px 10px;color:var(--amber)" title="重置该应用初始状态" onclick="resetApp(${a.idx},'${a.name.replace(/'/g,"\\'")}')">🔄</button>
+    ${enList.length>1?`<button class="bg" style="padding:9px 11px;color:var(--pink)" title="从轮盘隐藏" onclick="removeApp(${a.idx})">×</button>`:''}
+  </div>`).join('');
+  if(offList.length>0){
+    availWrap.style.display='block';
+    availGrid.innerHTML=offList.map(a=>`<button class="bg" onclick="addApp(${a.idx})">＋ ${a.name}</button>`).join('');
+  }else{
+    availWrap.style.display='none';
+  }
+}
+function renderAquaUI(){
+  if(!aquaCfg)return;
+  document.getElementById('aquaCard').style.display='block';
+  const tabs=document.getElementById('tankTabs');
+  tabs.innerHTML=(aquaCfg.tankNames||[]).map((n,i)=>`<button class="bg ${i===aquaSelTank?'on':''}" onclick="pickTank(${i})">${n}</button>`).join('');
+  const totF=aquaFishDraft.reduce((a,b)=>a+b,0);
+  document.getElementById('aquaTotal').textContent=`鱼 ${totF}/${aquaCfg.maxTotalFish}`;
+  document.getElementById('fishList').innerHTML=aquaCfg.fishSpecies.map((sp,i)=>{
+    const v=aquaFishDraft[i]||0, atMax=v>=sp.max||totF>=aquaCfg.maxTotalFish;
+    return `<div style="display:flex;align-items:center;justify-content:space-between;background:#071018;border:1px solid var(--line);border-radius:11px;padding:7px 9px;font-size:13px">
+      <span>${sp.name}<br><small style="color:var(--muted)">上限 ${sp.max}</small></span>
+      <span style="display:flex;align-items:center;gap:6px">
+        <button class="bg" style="min-height:36px;padding:4px 10px" ${v<=0?'disabled':''} onclick="adjFish(${i},-1)">-</button>
+        <b style="min-width:18px;text-align:center;color:${v>0?'var(--cyan)':'var(--muted)'}">${v}</b>
+        <button class="bg" style="min-height:36px;padding:4px 10px" ${atMax?'disabled':''} onclick="adjFish(${i},1)">+</button>
+      </span></div>`;
+  }).join('');
+  const pWrap=document.getElementById('plantWrap');
+  pWrap.style.display=(aquaSelTank===0)?'block':'none';
+  if(aquaSelTank===0){
+    const totP=aquaPlantDraft.reduce((a,b)=>a+b,0);
+    document.getElementById('plantTotal').textContent=`草 ${totP}/${aquaCfg.maxTotalPlants}`;
+    document.getElementById('plantList').innerHTML=aquaCfg.plantSpecies.map((pl,i)=>{
+      const v=aquaPlantDraft[i]||0, atMax=v>=pl.max||totP>=aquaCfg.maxTotalPlants;
+      return `<div style="display:flex;align-items:center;justify-content:space-between;background:#071018;border:1px solid var(--line);border-radius:11px;padding:7px 9px;font-size:13px">
+        <span>${pl.name}<br><small style="color:var(--muted)">上限 ${pl.max}</small></span>
+        <span style="display:flex;align-items:center;gap:6px">
+          <button class="bg" style="min-height:36px;padding:4px 10px" ${v<=0?'disabled':''} onclick="adjPlant(${i},-1)">-</button>
+          <b style="min-width:18px;text-align:center;color:${v>0?'var(--green)':'var(--muted)'}">${v}</b>
+          <button class="bg" style="min-height:36px;padding:4px 10px" ${atMax?'disabled':''} onclick="adjPlant(${i},1)">+</button>
+        </span></div>`;
+    }).join('');
+  }
+}
+function pickTank(t){
+  aquaSelTank=t;
+  aquaFishDraft=[...(aquaCfg.tanks[t]?.fish||[])];
+  aquaPlantDraft=[...(aquaCfg.marinePlants||[])];
+  document.getElementById('aquaMsg').textContent='';
+  renderAquaUI();
+}
+function adjFish(i,d){
+  const sp=aquaCfg.fishSpecies[i], nv=(aquaFishDraft[i]||0)+d;
+  const tot=aquaFishDraft.reduce((a,b)=>a+b,0)+d;
+  if(nv<0||nv>sp.max||tot>aquaCfg.maxTotalFish)return;
+  aquaFishDraft[i]=nv;renderAquaUI();
+}
+function adjPlant(i,d){
+  const pl=aquaCfg.plantSpecies[i], nv=(aquaPlantDraft[i]||0)+d;
+  const tot=aquaPlantDraft.reduce((a,b)=>a+b,0)+d;
+  if(nv<0||nv>pl.max||tot>aquaCfg.maxTotalPlants)return;
+  aquaPlantDraft[i]=nv;renderAquaUI();
+}
+async function loadAquaCfg(){
+  try{
+    const r=await fetch('/api/aquarium/config');
+    if(!r.ok)return;
+    aquaCfg=await r.json();
+    if(aquaCfg&&aquaCfg.ok)pickTank(aquaCfg.tankMode||0);
+  }catch(e){}
+}
+async function saveAquaCfg(){
+  const body=new URLSearchParams({tank:String(aquaSelTank),fish:aquaFishDraft.join(',')});
+  if(aquaSelTank===0)body.set('plants',aquaPlantDraft.join(','));
+  const r=await fetch('/api/aquarium/config',{method:'POST',body});
+  const d=await r.json();
+  if(r.ok&&d.ok){aquaCfg=d;pickTank(aquaSelTank);document.getElementById('aquaMsg').textContent='✅ 已保存并应用，断电重启不会丢失！';}
+  else document.getElementById('aquaMsg').textContent='❌ '+(d.msg||'保存失败');
+}
+async function resetAquaCfg(){
+  const r=await fetch('/api/aquarium/reset-default',{method:'POST',body:new URLSearchParams({tank:String(aquaSelTank)})});
+  const d=await r.json();
+  if(r.ok&&d.ok){aquaCfg=d;pickTank(aquaSelTank);document.getElementById('aquaMsg').textContent='🔄 已恢复本缸默认初始生态';}
+}
+async function saveNet(toDhcp){
+  const body=toDhcp?new URLSearchParams({ip:'',gw:'',mask:'',dns:''}):new URLSearchParams({
+    ip:document.getElementById('sip').value.trim(),
+    gw:document.getElementById('sgw').value.trim(),
+    mask:document.getElementById('smask').value.trim(),
+    dns:document.getElementById('sdns').value.trim()
+  });
+  const r=await fetch('/api/network',{method:'POST',body});
+  const d=await r.json();
+  if(r.ok&&d.ok){document.getElementById('netMsg').textContent='✅ 已保存，主机正在重启应用网络设置...';}
+  else document.getElementById('netMsg').textContent='❌ '+(d.msg||'设置失败');
+}
+async function poll(){
+  try{
+    const d=await (await fetch('/api/status')).json();
+    curAppId=d.appId||'';
+    document.getElementById('appName').textContent=d.appName;
+    document.getElementById('appVer').textContent=d.version;
+    document.getElementById('curSceneTag').textContent=d.appId;
+    document.getElementById('netBadge').textContent=d.wifi+' · '+d.ip;
+    document.getElementById('imuLine').textContent=`Pitch ${d.pitch.toFixed(1)}° · Roll ${d.roll.toFixed(1)}° · Yaw ${d.yaw.toFixed(1)}° · ${d.fps.toFixed(0)} FPS`;
+    document.getElementById('devInfo').innerHTML=`设备ID: <b style="color:var(--green)">${d.deviceId||'-'}</b> · MAC: ${d.mac||'-'}<br>局域网域名: <b style="color:var(--cyan)">http://${d.mdns||'cyber-aquarium.local'}/</b> · 模式: <b>${d.ipMode==='static'?'固定静态IP':'自动DHCP'}</b>`;
+
+    if(d.kTip)document.getElementById('btnKnock').textContent='👆 '+d.kTip+' (1敲)';
+    if(d.pTip)document.getElementById('btnPrimary').textContent='⚡ '+d.pTip+' (单击/2敲)';
+    if(d.sTip)document.getElementById('btnSecondary').textContent='🔀 '+d.sTip+' (双击/3敲)';
+
+    const ctxLabels={aquarium:'🐠 配置当前鱼缸阵容与水草',album:'🖼️ 上传或投屏电子相册照片',todo:'✅ 编辑今日待办事项清单',nixie:'🌤️ 同步或校准辉光管天气温湿度'};
+    const jb=document.getElementById('ctxJumpBtn');
+    if(curAppId&&curAppId.startsWith('lua_')){jb.style.display='inline-flex';document.getElementById('ctxJumpTxt').textContent='✏️ 在线热改当前 Lua 应用代码 ('+curAppId+')';}
+    else if(ctxLabels[curAppId]){jb.style.display='inline-flex';document.getElementById('ctxJumpTxt').textContent=ctxLabels[curAppId];}
+    else{jb.style.display='none';}
+
+    if(!netInit){
+      netInit=true;
+      if(d.staticIp)document.getElementById('sip').value=d.staticIp;
+      if(d.gateway)document.getElementById('sgw').value=d.gateway;
+      if(d.subnet)document.getElementById('smask').value=d.subnet;
+      if(d.dns)document.getElementById('sdns').value=d.dns;
+    }
+    const now=Date.now();
+    if(now>briLockUntil&&typeof d.bri==='number'){
+      document.getElementById('briRange').value=d.bri;
+      document.getElementById('briVal').textContent=d.bri+'%';
+    }
+    if(now>volLockUntil&&typeof d.vol==='number'){
+      document.getElementById('volRange').value=d.vol;
+      document.getElementById('volVal').textContent=d.vol+'%';
+    }
+    if(typeof d.rot==='number'){
+      document.querySelectorAll('#rotBtns button').forEach(b=>b.classList.toggle('on',Number(b.dataset.rot)===d.rot));
+    }
+    if(typeof d.pwr==='number'){
+      document.querySelectorAll('#pwrBtns button').forEach(b=>b.classList.toggle('on',Number(b.dataset.pwr)===d.pwr));
+    }
+    const mb=document.getElementById('muteBtn');
+    mb.textContent=(d.muted||d.dnd)?'🔇 音效: 已静音':'🔊 音效: 开启';
+    mb.classList.toggle('on',!(d.muted||d.dnd));
+    const db=document.getElementById('dndBtn');if(db){db.textContent=d.dnd?'🌙 勿扰静音: 开':'🌙 勿扰静音: 关';db.classList.toggle('on',!!d.dnd);}
+    const ab=document.getElementById('aslpBtn');if(ab){ab.textContent=d.autoSleep?'💤 30秒自动熄屏: 开':'💤 30秒自动熄屏: 关 (默认常亮)';ab.classList.toggle('on',!!d.autoSleep);}
+    renderApps(d.apps,d.appIdx);
+  }catch(e){}
+}
+setInterval(poll,900);poll();loadAquaCfg();loadWeather();loadTodo();loadAlbum();loadWifiList();loadLuaStore();
+
+const LUA_STORE_CATALOG=[];
+
+let luaInstalledIds=new Set(),luaBuiltins=[];
+async function loadLuaStore(){
+  try{
+    const d=await (await fetch('/api/lua/list')).json();
+    if(!d||!d.ok)return;
+    const items=d.items||[];
+    luaBuiltins=d.builtins||[];
+    luaInstalledIds=new Set(items.map(x=>x.id));
+    const ovCnt=items.filter(x=>x.override).length;
+    const stCnt=items.length-ovCnt;
+    document.getElementById('luaStat').textContent=`独立 ${stCnt}/${(d.maxTotal||24)-(d.builtinCount||13)} · 热覆盖 ${ovCnt} · 剩余 ${((d.freeKB||0)/1024).toFixed(1)} MB`;
+    const sel=document.getElementById('luaTargetSel');
+    if(sel&&luaBuiltins.length){
+      const prev=sel.value;
+      sel.innerHTML='<option value="">➕ 独立动态 Lua 应用 (lua_*)</option>'+luaBuiltins.map(b=>`<option value="${b.id}">${b.overridden?'🔥 已热覆盖':'🔧 热覆盖内置'}: ${b.shortName.replace(/</g,'&lt;')} (${b.id})</option>`).join('');
+      if(prev)sel.value=prev;
+    }
+    const listEl=document.getElementById('luaInstalledList');
+    listEl.innerHTML=items.length?items.map(it=>`<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 12px;border:1px solid ${it.active?'var(--cyan)':'var(--line)'};border-radius:13px;background:#07131d;flex-wrap:wrap">
+      <div style="min-width:140px;flex:1">
+        <b style="color:var(--text)">${it.shortName.replace(/</g,'&lt;')}</b> <span style="font-size:11px;color:${it.override?'var(--amber)':'var(--cyan)'}">${it.override?'🔥热覆盖内置 · ':''}${it.id}</span>
+        <div style="font-size:12px;color:var(--muted)">${it.name.replace(/</g,'&lt;')} · ${(it.bytes/1024).toFixed(1)} KB</div>
+      </div>
+      <div style="display:flex;gap:6px">
+        <button class="bp" style="min-height:36px;padding:5px 10px;font-size:12px" onclick="openLua('${it.id}')">📺 上屏</button>
+        <button class="bg" style="min-height:36px;padding:5px 10px;font-size:12px" onclick="editLuaApp('${it.id}')">✏️ 改代码</button>
+        <button class="bg" style="min-height:36px;padding:5px 10px;font-size:12px;color:${it.override?'var(--amber)':'#ff93a6'}" onclick="uninstallLua('${it.id}','${it.shortName.replace(/'/g,"\\'")}',${it.override?'true':'false'})">${it.override?'🔄 恢复出厂C++版':'卸载'}</button>
+      </div>
+    </div>`).join(''):'<div style="font-size:13px;color:var(--muted)">暂未安装动态 Lua 应用，可在下方工坊编写或导入 .lua 脚本一键秒推上屏</div>';
+    renderLuaCatalog();
+    if(!document.getElementById('luaId').value){
+      if(items.length)editLuaApp(items[0].id,true);
+      else newLuaTemplate(false);
+    }
+  }catch(e){}
+}
+function selectLuaTarget(bid){
+  if(!bid){newLuaTemplate();return;}
+  const b=luaBuiltins.find(x=>x.id===bid);
+  if(!b)return;
+  if(b.overridden){editLuaApp(bid,true);return;}
+  fillWorkshopFromObj({
+    id:b.id,shortName:b.shortName,name:b.name+' (Lua热覆盖)',kTip:b.kTip,pTip:b.pTip,sTip:b.sTip,
+    code:`-- 🔥 内置应用同名热覆盖脚本: ${b.shortName} (${b.id})\n-- 原生 C++ 存档已安全隔离保留，点击「🔄 恢复出厂C++版」可无损还原！\nlocal pulse = 0\nfunction on_knock() pulse = 1.0; sfx.play("knock") end\nfunction on_primary() pulse = 1.3; sfx.play("enter") end\nfunction step(dt) if pulse > 0 then pulse = math.max(0, pulse - dt*1.3) end end\nfunction render(inp)\n  gfx.clear()\n  holo.camera(inp.yaw*0.6 + inp.roll*0.8, 16 + inp.pitch*0.6, 0, 360, 325)\n  holo.orb3d(0, 0, 0, 38+pulse*8, 38+pulse*8, 38+pulse*8, "#061624", "#248eb8", "#6ef8ff", "#38c5e8", inp.t*45, 14)\n  holo.ring3d(0, 0, 0, 62+pulse*10, 62+pulse*10, 18, inp.t*36, -12, "#ffd166", 1.5, 0.9)\n  holo.flush()\nend`
+  },false);
+  document.getElementById('luaMsg').style.color='var(--amber)';
+  document.getElementById('luaMsg').textContent=`🎯 已选中内置槽位「${b.shortName} (${b.id})」：修改并保存后将立即热覆盖原生版，随时可 1 键恢复出厂 C++ 版！`;
+}
+function renderLuaCatalog(){
+  const el=document.getElementById('luaCatalogGrid');
+  if(!el)return;
+  el.innerHTML=LUA_STORE_CATALOG.map((ap,idx)=>{
+    const inst=luaInstalledIds.has(ap.id);
+    return `<div style="padding:12px;border:1px solid var(--line);border-radius:14px;background:#081520;display:grid;gap:7px">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+        <div><span style="font-size:17px">${ap.icon}</span> <b style="font-size:14.5px">${ap.name}</b></div>
+        <span style="font-size:11px;color:${inst?'var(--green)':'var(--muted)'}">${inst?'● 已安装':'未安装'}</span>
+      </div>
+      <div style="font-size:12.5px;color:var(--muted);line-height:1.45">${ap.desc}</div>
+      <div style="display:flex;gap:7px;flex-wrap:wrap">
+        <button class="${inst?'bg':'bp'}" style="min-height:38px;padding:6px 12px;font-size:13px;flex:1" onclick="installCatalogLua(${idx})">${inst?'🔄 重装/还原官方版并上屏':'📥 一键安装并立即上屏'}</button>
+        <button class="bg" style="min-height:38px;padding:6px 12px;font-size:13px" onclick="fillWorkshopFromObj(LUA_STORE_CATALOG[${idx}],true)">🔎 看源码</button>
+      </div>
+    </div>`;
+  }).join('');
+}
+function fillWorkshopFromObj(o,scroll){
+  const id=o.id||'lua_demo';
+  document.getElementById('luaId').value=id;
+  document.getElementById('luaShort').value=o.shortName||'';
+  document.getElementById('luaFullName').value=o.name||'';
+  document.getElementById('luaKTip').value=o.kTip||'轻敲互动';
+  document.getElementById('luaPTip').value=o.pTip||'主互动';
+  document.getElementById('luaSTip').value=o.sTip||'切换模式';
+  document.getElementById('luaCode').value=o.code||'';
+  const sel=document.getElementById('luaTargetSel');
+  if(sel)sel.value=luaBuiltins.some(b=>b.id===id)?id:'';
+  if(scroll)document.getElementById('luaWorkshopCard').scrollIntoView({behavior:'smooth',block:'start'});
+}
+async function installCatalogLua(idx){
+  const ap=LUA_STORE_CATALOG[idx];if(!ap)return;
+  const m=document.getElementById('luaMsg');
+  m.style.color='var(--amber)';m.textContent='⏳ 正在下发并编译 '+ap.name+' ...';
+  const body=new URLSearchParams({id:ap.id,name:ap.name,shortName:ap.shortName,kTip:ap.kTip,pTip:ap.pTip,sTip:ap.sTip,code:ap.code,open:'1'});
+  try{
+    const d=await (await fetch('/api/lua/install',{method:'POST',body})).json();
+    if(d&&d.ok){
+      fillWorkshopFromObj(ap,false);
+      m.style.color='var(--green)';m.textContent='✅ 已秒级安装并在主机屏幕全屏打开：'+ap.name;
+      loadLuaStore();poll();
+    }else{
+      m.style.color='#ff8098';m.textContent='❌ '+(d.msg||'安装失败');
+    }
+  }catch(e){m.style.color='#ff8098';m.textContent='❌ 网络请求失败';}
+}
+async function editLuaApp(id,noScroll){
+  try{
+    const d=await (await fetch('/api/lua/get?id='+encodeURIComponent(id))).json();
+    if(d&&d.ok){
+      fillWorkshopFromObj(d,!noScroll);
+      document.getElementById('luaMsg').style.color='var(--cyan)';
+      document.getElementById('luaMsg').textContent='✏️ 已加载 '+id+' 实机源码，修改后点击「⚡ 保存并秒级热刷新上机」即刻生效！';
+    }
+  }catch(e){}
+}
+async function pushLuaWorkshop(openNow){
+  const id=document.getElementById('luaId').value.trim();
+  const shortName=document.getElementById('luaShort').value.trim()||id.replace(/^lua_/,'');
+  const name=document.getElementById('luaFullName').value.trim()||('Lua · '+shortName);
+  const kTip=document.getElementById('luaKTip').value.trim()||'轻敲互动';
+  const pTip=document.getElementById('luaPTip').value.trim()||'主互动';
+  const sTip=document.getElementById('luaSTip').value.trim()||'切换模式';
+  const code=document.getElementById('luaCode').value;
+  const m=document.getElementById('luaMsg');
+  m.style.color='var(--amber)';m.textContent='⏳ 正在预编译并热更新到主机 PSRAM ...';
+  try{
+    const body=new URLSearchParams({id,name,shortName,kTip,pTip,sTip,code,open:openNow?'1':'0'});
+    const d=await (await fetch('/api/lua/install',{method:'POST',body})).json();
+    if(d&&d.ok){
+      m.style.color='var(--green)';
+      m.textContent='✅ 热更新成功！主机已零重启刷新画面并同步更新主轮盘 3D 缩略图 ('+new Date().toTimeString().slice(0,8)+')';
+      loadLuaStore();poll();
+    }else{
+      m.style.color='#ff8098';
+      m.textContent='❌ Lua 编译/运行报错: '+(d.msg||'未知错误');
+    }
+  }catch(e){m.style.color='#ff8098';m.textContent='❌ 请求失败';}
+}
+async function openLua(id){
+  await fetch('/api/lua/open',{method:'POST',body:new URLSearchParams({id})});
+  poll();loadLuaStore();
+}
+async function uninstallLua(id,name,isOv){
+  const msg=isOv?('确定恢复「'+name+' ('+id+')」为出厂原生 C++ 版本吗？(原 C++ 存档不受影响)'):('确定从主机卸载动态应用「'+name+' ('+id+')」吗？');
+  if(!confirm(msg))return;
+  const d=await (await fetch('/api/lua/uninstall',{method:'POST',body:new URLSearchParams({id})})).json();
+  if(d&&d.ok){loadLuaStore();poll();}
+  else alert(d.msg||'操作失败');
+}
+function newLuaTemplate(scroll=true){
+  const nid='lua_custom_'+Math.floor(100+Math.random()*900);
+  fillWorkshopFromObj({
+    id:nid,shortName:'自定义3D',name:'自定义全息场景 · Lua动态版',
+    kTip:'脉冲闪烁',pTip:'加速旋转',sTip:'切换配色',
+    code:`-- ✨ 自定义 Holo3D 全息应用模板
+local spin, pulse = 0, 0
+function on_knock() pulse = 1.0; sfx.tone("sine", 140, 580, 1120, 0.9) end
+function on_primary() pulse = 1.4; sfx.play("warp") end
+
+function step(dt)
+  spin = spin + dt * (40 + pulse * 120)
+  if pulse > 0 then pulse = math.max(0, pulse - dt * 1.5) end
+end
+
+function render(inp)
+  gfx.clear()
+  holo.camera(inp.yaw * 0.7 + inp.roll * 0.8, 16 + inp.pitch * 0.7, 0, 360, 320)
+  local s = 1.0 + pulse * 0.2
+  holo.box3d(0, 0, 0, 56*s, 56*s, 56*s, spin*0.6, spin, 15, "#061624", "#1d7aa6", "#4ef7ff", 0.92)
+  holo.ring3d(0, 0, 0, 68*s, 68*s, 22, -spin*0.5, -14, "#ffd166", 1.3, 0.85)
+  holo.flush()
+end`
+  },scroll);
+}
+function exportLuaFile(){
+  const id=(document.getElementById('luaId').value.trim()||'lua_custom');
+  const shortName=document.getElementById('luaShort').value.trim();
+  const fullName=document.getElementById('luaFullName').value.trim();
+  const kTip=document.getElementById('luaKTip').value.trim();
+  const pTip=document.getElementById('luaPTip').value.trim();
+  const sTip=document.getElementById('luaSTip').value.trim();
+  const body=document.getElementById('luaCode').value.replace(/^(?:--\s*@(?:id|short|name|ktip|ptip|stip):.*\r?\n)*/,'');
+  const hdr=`-- @id: ${id}\n-- @short: ${shortName}\n-- @name: ${fullName}\n-- @ktip: ${kTip}\n-- @ptip: ${pTip}\n-- @stip: ${sTip}\n`;
+  const a=document.createElement('a');
+  a.href=URL.createObjectURL(new Blob([hdr+body],{type:'text/plain;charset=utf-8'}));
+  a.download=id+'.lua';
+  a.click();
+  setTimeout(()=>URL.revokeObjectURL(a.href),1500);
+}
+function importLuaFile(f){
+  if(!f)return;
+  const r=new FileReader();
+  r.onload=()=>{
+    const txt=String(r.result||'');
+    const tag=(k)=>{const m=txt.match(new RegExp('^--\\s*@'+k+':\\s*(.+)$','mi'));return m?m[1].trim():'';};
+    const base=f.name.replace(/\.[^.]+$/,'').toLowerCase().replace(/[^a-z0-9_]/g,'_');
+    let id=tag('id')||(luaBuiltins.some(b=>b.id===base)?base:(base.startsWith('lua_')?base:('lua_'+base.slice(0,16))));
+    fillWorkshopFromObj({
+      id,
+      shortName:tag('short')||base.slice(0,10),
+      name:tag('name')||('Lua · '+base.slice(0,14)),
+      kTip:tag('ktip')||'轻敲互动',
+      pTip:tag('ptip')||'主互动',
+      sTip:tag('stip')||'切换模式',
+      code:txt
+    },false);
+    document.getElementById('luaMsg').style.color='var(--cyan)';
+    document.getElementById('luaMsg').textContent='📂 已导入 '+f.name+' (ID: '+id+')，点击「⚡ 保存并秒级热刷新上机」即可直接运行！';
+  };
+  r.readAsText(f);
+}
+
+async function loadWeather(){
+  try{
+    const d=await (await fetch('/api/weather')).json();
+    if(!d||!d.ok)return;
+    const cm={sunny:'晴',cloudy:'多云',rain:'雨',snow:'雪'};
+    document.getElementById('wStat').textContent=(d.city||'自动定位')+' · '+(cm[d.cond]||d.cond)+' '+d.tempC+'°C · '+d.humidity+'%';
+    document.getElementById('wCond').value=d.cond||'sunny';
+    document.getElementById('wTemp').value=d.tempC;
+    document.getElementById('wHum').value=d.humidity;
+    const sel=document.getElementById('wCity');
+    for(const opt of sel.options){if(opt.value.split(',')[0]===(d.city||'')){sel.value=opt.value;break;}}
+  }catch(e){}
+}
+function wmoToCond(c){if(c<=1)return'sunny';if(c<=48)return'cloudy';if((c>=71&&c<=77)||c===85||c===86)return'snow';return'rain';}
+async function syncPhoneTimeNow(){
+  await fetch('/api/time?ms='+Date.now(),{method:'POST'});
+}
+async function syncPhoneAll(){
+  const m=document.getElementById('wMsg');
+  const nowStr=new Date().toTimeString().slice(0,8);
+  m.textContent='⏳ 正在同步手机时间 ('+nowStr+') 与温湿度...';
+  try{await syncPhoneTimeNow();}catch(e){}
+  const v=document.getElementById('wCity').value;
+  let city='',lat='',lon='';
+  if(v){const a=v.split(',');city=a[0];if(a.length===3){lat=a[1];lon=a[2];}}
+  // 1) 优先尝试手机浏览器自身网络拉取实时天气（即使主机在热点模式，手机蜂窝并发或局域网也能直接获取并写入主机记忆）
+  try{
+    let qLat=lat,qLon=lon,qCity=city||'手机定位';
+    if(!qLat||!qLon){
+      const ac=new AbortController();setTimeout(()=>ac.abort(),2200);
+      const ipd=await (await fetch('https://ipwho.is/?lang=zh-CN',{signal:ac.signal})).json();
+      if(ipd&&ipd.success&&ipd.latitude){qLat=String(ipd.latitude);qLon=String(ipd.longitude);qCity=ipd.city||qCity;}
+    }
+    if(qLat&&qLon){
+      const ac2=new AbortController();setTimeout(()=>ac2.abort(),2800);
+      const wd=await (await fetch(`https://api.open-meteo.com/v1/forecast?latitude=${qLat}&longitude=${qLon}&current=temperature_2m,relative_humidity_2m,weather_code`,{signal:ac2.signal})).json();
+      if(wd&&wd.current){
+        const cond=wmoToCond(Number(wd.current.weather_code||0));
+        const tempC=Math.round(Number(wd.current.temperature_2m||22));
+        const hum=Math.round(Number(wd.current.relative_humidity_2m||55));
+        const p=new URLSearchParams({city:qCity,lat:qLat,lon:qLon,cond,tempC:String(tempC),humidity:String(hum)});
+        await fetch('/api/weather/set',{method:'POST',body:p});
+        m.textContent=`✅ 手机时间 (${nowStr}) + ${qCity}实时温湿度 (${tempC}°C/${hum}%) 已同步并永久记忆！`;
+        loadWeather();return;
+      }
+    }
+  }catch(e){}
+  // 2) 再尝试由主机自身 Wi-Fi 拉取
+  try{
+    const p=new URLSearchParams();
+    if(city){p.set('city',city);if(lat&&lon){p.set('lat',lat);p.set('lon',lon);}}
+    const d=await (await fetch('/api/weather/sync',{method:'POST',body:p})).json();
+    if(d&&d.ok){
+      m.textContent=`✅ 手机时间 (${nowStr}) + 实时温湿度 (${d.tempC}°C/${d.humidity}%) 已同步并永久记忆！`;
+      loadWeather();return;
+    }
+  }catch(e){}
+  // 3) 完全离线热点环境：将手机时间 + 当前输入框温湿度一并写入 NVS 永久记忆
+  await setWeatherManual(true);
+  m.textContent=`✅ 手机时间 (${nowStr}) 已同步记忆！当前无外网，已按上方设定温湿度保存永久记忆`;
+}
+async function syncWeather(){
+  const m=document.getElementById('wMsg');
+  m.textContent='⏳ 正在同步手机时间并联网拉取实时温湿度...';
+  try{await syncPhoneTimeNow();}catch(e){}
+  const v=document.getElementById('wCity').value;
+  const p=new URLSearchParams();
+  if(v){const a=v.split(',');p.set('city',a[0]);if(a.length===3){p.set('lat',a[1]);p.set('lon',a[2]);}}
+  try{
+    const d=await (await fetch('/api/weather/sync',{method:'POST',body:p})).json();
+    m.textContent=d.ok?'✅ 时间与实时温湿度已同步并记忆！':'⚠️ 主机当前未连外网，可点上方「📱 一键同步」或修改下方温度点保存记忆';
+    loadWeather();
+  }catch(e){m.textContent='⚠️ 请求失败';}
+}
+async function setWeatherManual(silent){
+  try{await syncPhoneTimeNow();}catch(e){}
+  const v=document.getElementById('wCity').value;
+  const p=new URLSearchParams({cond:document.getElementById('wCond').value,tempC:document.getElementById('wTemp').value||'22',humidity:document.getElementById('wHum').value||'55'});
+  if(v){const a=v.split(',');if(a[0])p.set('city',a[0]);if(a.length===3){p.set('lat',a[1]);p.set('lon',a[2]);}}
+  await fetch('/api/weather/set',{method:'POST',body:p});
+  if(!silent)document.getElementById('wMsg').textContent='✅ 手机当前时间与设定温湿度已一并写入主机永久记忆！';
+  loadWeather();
+}
+async function loadTodo(){
+  try{
+    const d=await (await fetch('/api/todo')).json();
+    if(!d||!d.ok)return;
+    const list=document.getElementById('todoList'), items=d.items||[];
+    const doneCnt=items.filter(x=>x.done).length;
+    document.getElementById('todoStat').textContent=doneCnt+'/'+items.length+' 已完成';
+    list.innerHTML=items.length?items.map((it,i)=>`<div style="display:flex;align-items:center;gap:10px;padding:9px 11px;border:1px solid var(--line);border-radius:12px;background:#08161d"><input type="checkbox" ${it.done?'checked':''} onchange="toggleTodo(${i})" style="width:20px;height:20px;margin:0;accent-color:var(--green)"><span style="flex:1;font-size:14px;${it.done?'text-decoration:line-through;color:var(--muted)':'color:var(--text)'}">${it.text.replace(/</g,'&lt;')}</span><button class="bg" style="min-height:34px;padding:4px 10px;font-size:12px;color:#ff93a6" onclick="delTodo(${i})">删除</button></div>`).join(''):'<div style="font-size:13px;color:var(--muted);padding:6px 0">今天还没有待办，在上方输入添加吧</div>';
+  }catch(e){}
+}
+async function addTodo(){
+  const inp=document.getElementById('todoIn');
+  const txt=inp.value.trim();if(!txt)return;
+  inp.value='';
+  await fetch('/api/todo/add',{method:'POST',body:new URLSearchParams({text:txt})});
+  loadTodo();
+}
+async function toggleTodo(i){await fetch('/api/todo/toggle?idx='+i,{method:'POST'});loadTodo();}
+async function delTodo(i){await fetch('/api/todo/del?idx='+i,{method:'POST'});loadTodo();}
+async function clearTodo(m){if(m==='all'&&!confirm('确定清空今日全部事项？'))return;await fetch('/api/todo/clear?mode='+m,{method:'POST'});loadTodo();}
+
+async function loadAlbum(){
+  try{
+    const d=await (await fetch('/api/album/list')).json();
+    if(!d||!d.ok)return;
+    const files=d.files||[];
+    document.getElementById('albumStat').textContent=files.length+' 张 · 剩余 '+Math.round((d.freeKB||0)/1024*10)/10+' MB';
+    const el=document.getElementById('albList');
+    el.innerHTML=files.length?files.map((fn,i)=>`<div class="alb-card">
+      <img class="alb-thumb" src="/api/album/thumb?name=${encodeURIComponent(fn)}" loading="lazy" alt="#${i+1}" onclick="showAlbum(${i})">
+      <div style="display:flex;align-items:center;justify-content:space-between;font-size:12px;color:var(--muted)"><span>#${i+1}</span><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:86px">${fn.replace('.rgb','')}</span></div>
+      <div style="display:grid;grid-template-columns:1fr auto;gap:6px">
+        <button class="bp" style="min-height:36px;padding:5px 8px;font-size:12px" onclick="showAlbum(${i})">📺 投屏</button>
+        <button class="bg" style="min-height:36px;padding:5px 9px;font-size:12px;color:#ff93a6" onclick="delAlbum('${fn}')">删</button>
+      </div>
+    </div>`).join(''):'<div style="font-size:13px;color:var(--muted);grid-column:1/-1">暂无照片，点击上方虚线框从手机相册上传</div>';
+  }catch(e){}
+}
+async function showAlbum(i){await fetch('/api/album/show?idx='+i,{method:'POST'});poll();}
+async function delAlbum(fn){if(!confirm('删除这张照片？'))return;await fetch('/api/album/del?name='+encodeURIComponent(fn),{method:'POST'});loadAlbum();}
+function imgToRgb565Blob(fileObj){
+  return new Promise((resolve,reject)=>{
+    const img=new Image();
+    const url=URL.createObjectURL(fileObj);
+    img.onload=()=>{
+      URL.revokeObjectURL(url);
+      const W=320,H=240;
+      const cv=document.createElement('canvas');cv.width=W;cv.height=H;
+      const cx=cv.getContext('2d');
+      cx.fillStyle='#000';cx.fillRect(0,0,W,H);
+      const sc=Math.max(W/img.width,H/img.height);
+      const dw=img.width*sc,dh=img.height*sc;
+      cx.drawImage(img,(W-dw)/2,(H-dh)/2,dw,dh);
+      const px=cx.getImageData(0,0,W,H).data;
+      const buf=new Uint16Array(W*H);
+      for(let i=0,j=0;i<W*H;i++,j+=4){
+        const r=px[j]>>3,g=px[j+1]>>2,b=px[j+2]>>3;
+        buf[i]=(r<<11)|(g<<5)|b;
+      }
+      resolve(new Blob([buf.buffer],{type:'application/octet-stream'}));
+    };
+    img.onerror=()=>{URL.revokeObjectURL(url);reject(new Error('图片解码失败'));};
+    img.src=url;
+  });
+}
+async function uploadAlbumFiles(fileList){
+  if(!fileList||!fileList.length)return;
+  const msg=document.getElementById('albMsg');
+  for(let k=0;k<fileList.length;k++){
+    msg.textContent='⏳ 正在转换并上传第 '+(k+1)+'/'+fileList.length+' 张...';
+    try{
+      const blob=await imgToRgb565Blob(fileList[k]);
+      const fd=new FormData();fd.append('photo',blob,'photo.rgb');
+      const r=await fetch('/api/album/upload',{method:'POST',body:fd});
+      if(!r.ok)throw new Error('上传失败');
+    }catch(e){msg.textContent='❌ '+(e.message||'上传出错');return;}
+  }
+  document.getElementById('albFile').value='';
+  msg.textContent='✅ 上传完成！点击「📺 投屏」即可立即在主机全屏展示';
+  loadAlbum();
+}
+function act(c){fetch('/api/action?cmd='+c,{method:'POST'}).then(poll);}
+function switchApp(i){fetch('/api/action?cmd=app&val='+i,{method:'POST'}).then(poll);}
+function addApp(i){fetch('/api/app/add?idx='+i,{method:'POST'}).then(poll);}
+function removeApp(i){fetch('/api/app/remove?idx='+i,{method:'POST'}).then(poll);}
+function resetApp(i,name){if(confirm('确定要重置「'+name+'」的记忆状态吗？'))fetch('/api/app/reset?idx='+i,{method:'POST'}).then(poll);}
+function briPreview(v){briLockUntil=Date.now()+1400;document.getElementById('briVal').textContent=v+'%';}
+function setBri(v){briLockUntil=Date.now()+1400;document.getElementById('briVal').textContent=v+'%';fetch('/api/action?cmd=bri&val='+v,{method:'POST'});}
+function volPreview(v){volLockUntil=Date.now()+1400;document.getElementById('volVal').textContent=v+'%';}
+function setVol(v){volLockUntil=Date.now()+1400;document.getElementById('volVal').textContent=v+'%';fetch('/api/action?cmd=vol&val='+v,{method:'POST'});}
+function setRot(r){fetch('/api/action?cmd=rot&val='+r,{method:'POST'}).then(poll);}
+function setPwr(p){fetch('/api/action?cmd=pwr&val='+p,{method:'POST'}).then(poll);}
+function pick(f){if(!f)return;file=f;document.getElementById('dz').firstChild.textContent=f.name+' ('+(f.size/1024).toFixed(0)+' KB)';document.getElementById('ob').disabled=false;}
+function ota(){
+  if(!file)return;document.getElementById('ob').disabled=true;
+  const fd=new FormData();fd.append('firmware',file);
+  const x=new XMLHttpRequest();x.open('POST','/update',true);
+  x.upload.onprogress=e=>{if(e.lengthComputable)document.getElementById('bf').style.width=Math.round(e.loaded*100/e.total)+'%';};
+  x.onload=()=>{document.getElementById('om').textContent=x.status===200?'✅ 烧录成功！主机重启中...':'❌ '+x.responseText;if(x.status===200)setTimeout(()=>location.reload(),3500);};
+  x.send(fd);
+}
+async function loadWifiList(){
+  try{
+    const d=await (await fetch('/api/wifi/list')).json();
+    if(!d||!d.ok)return;
+    const el=document.getElementById('wifiList'), arr=d.list||[];
+    el.innerHTML=arr.length?arr.map((w,i)=>`<div style="display:flex;align-items:center;gap:6px;padding:8px 10px;border:1px solid ${w.connected?'var(--green)':'var(--line)'};border-radius:12px;background:#08161d">
+      <span style="font-size:12px;font-weight:700;color:${i===0?'var(--cyan)':'var(--muted)'};min-width:24px">#${i+1}</span>
+      <span style="flex:1;font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${w.ssid.replace(/</g,'&lt;')}${w.connected?' <span style="font-size:11px;color:var(--green)">●已连</span>':''}</span>
+      ${i>0?`<button class="bg" style="min-height:34px;padding:4px 8px;font-size:12px" onclick="moveWifi(${i},'up')">↑</button>`:''}
+      ${i<arr.length-1?`<button class="bg" style="min-height:34px;padding:4px 8px;font-size:12px" onclick="moveWifi(${i},'down')">↓</button>`:''}
+      ${!w.connected?`<button class="bg" style="min-height:34px;padding:4px 10px;font-size:12px;color:var(--cyan)" onclick="connWifi(${i})">连接</button>`:''}
+      <button class="bg" style="min-height:34px;padding:4px 9px;font-size:12px;color:#ff93a6" onclick="delWifi(${i},'${w.ssid.replace(/'/g,"\\'")}')">×</button>
+    </div>`).join(''):'<div style="font-size:13px;color:var(--muted)">暂无记忆 Wi-Fi，请在下方添加</div>';
+  }catch(e){}
+}
+async function scanWifi(){
+  const box=document.getElementById('wifiScan'), m=document.getElementById('wifiMsg');
+  m.textContent='⏳ 正在扫描附近 2.4G Wi-Fi...';
+  try{
+    const arr=await (await fetch('/api/scan')).json();
+    box.innerHTML=arr.map(x=>`<button class="bg pill" style="min-height:34px;padding:4px 10px;font-size:12px" onclick="document.getElementById('s').value='${x.ssid.replace(/'/g,"\\'")}'">${x.ssid.replace(/</g,'&lt;')} (${x.rssi})</button>`).join('');
+    m.textContent=arr.length?'点击上方热点名称自动填入':'未扫描到附近 2.4G 网络';
+  }catch(e){m.textContent='扫描失败';}
+}
+async function saveWifi(conn){
+  const s=document.getElementById('s').value.trim(), p=document.getElementById('p').value;
+  if(!s)return;
+  await fetch('/api/wifi/add',{method:'POST',body:new URLSearchParams({s,p,top:conn?'1':'0'})});
+  document.getElementById('p').value='';
+  if(conn){
+    document.getElementById('wifiMsg').textContent='正在切换到 '+s+' ...（切换路由器后请连同一 Wi-Fi 并访问 cyber-aquarium.local）';
+    await fetch('/api/wifi/connect',{method:'POST',body:new URLSearchParams({s})});
+  }else{
+    document.getElementById('wifiMsg').textContent='✅ 已加入记忆列表，开机按优先级自动连接';
+  }
+  loadWifiList();
+}
+async function connWifi(i){
+  document.getElementById('wifiMsg').textContent='正在切换连接...（若切换路由器请通过 cyber-aquarium.local 重新打开）';
+  await fetch('/api/wifi/connect',{method:'POST',body:new URLSearchParams({idx:String(i)})});
+}
+async function moveWifi(i,dir){await fetch('/api/wifi/move',{method:'POST',body:new URLSearchParams({idx:String(i),dir})});loadWifiList();}
+async function delWifi(i,name){if(!confirm('移除已记忆的 Wi-Fi：'+name+'？'))return;await fetch('/api/wifi/del',{method:'POST',body:new URLSearchParams({idx:String(i)})});loadWifiList();}
+</script></body></html>
