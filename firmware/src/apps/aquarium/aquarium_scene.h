@@ -14,9 +14,11 @@
 
 #ifdef ARDUINO
 #include "../../common/host_runtime.h"
+#include "../../common/runtime/aqua_holo_accel.h"
 #else
 #include "../../common/canvas2d.h"
 #include "../../common/holo3d.h"
+#include "../../common/runtime/aqua_holo_accel.h"
 #ifndef CYBER_HOST_INPUT_DEFINED
 #define CYBER_HOST_INPUT_DEFINED
 struct HostInput {
@@ -4524,6 +4526,46 @@ public:
   }
 
   void drawAnimal(Canvas2D& ctx, const Holo3D::Camera& cam, const CyberAquariumApp::Fish& f) const {
+    HoloBioAccel::BioPose bp;
+    bp.camCx        = cam.s.cx;
+    bp.kind         = (int)f.kind;
+    bp.x            = f.x;
+    bp.y            = f.y;
+    bp.z            = f.z;
+    bp.size         = f.size;
+    bp.yaw          = f.yaw;
+    bp.pitch        = f.pitch;
+    bp.roll         = f.roll;
+    bp.beat         = f.beat;
+    bp.effort       = f.effort;
+    bp.bend         = f.bend;
+    bp.inflate      = f.inflate;
+    bp.perch        = f.perch;
+    bp.stride       = f.stride;
+    bp.vx           = f.vx;
+    bp.vz           = f.vz;
+    bp.bell         = f.bell;
+    bp.trailX       = f.trailX;
+    bp.trailZ       = f.trailZ;
+    bp.trailStretch = f.trailStretch;
+    bp.tailEscape   = f.tailEscape;
+    bp.phase        = f.phase;
+    bp.isCherry     = f.isCherryShrimp;
+    bp.hasManta     = f.hasManta;
+    if (f.hasManta) {
+      bp.mYaw      = f.manta.yaw;
+      bp.mPitch    = f.manta.pitch;
+      bp.mRoll     = f.manta.roll;
+      bp.mZ        = f.manta.z;
+      bp.mPhase    = f.manta.phase;
+      bp.mEffort   = f.manta.effort;
+      bp.mTurnBias = f.manta.turnBias;
+    }
+    bp.biteActive = false; // render() calls drawBite() separately in C++
+    HoloBioAccel::drawBioAnimal(ctx, bp, simTime);
+  }
+
+  void drawAnimalLegacyUnused(Canvas2D& ctx, const Holo3D::Camera& cam, const CyberAquariumApp::Fish& f) const {
     using namespace CyberAquariumApp;
     if (f.hasManta) {
       Manta::draw(ctx, cam, f);

@@ -2,7 +2,7 @@
 /*
  * 赛博鱼缸 · 辉光管时钟 (Nixie Clock · 冰蓝天气版 v1.0.5)
  * 1:1 C++ 移植自 cyber-aquarium/src/nixie.js & src/nixie-render.js
- * 纯黑 #000000 全息底色 · 6位无框蜂窝阳极网 · 连续阴极丝放电辉光 · 天气/番茄钟/世界线
+ * 纯黑 #000000 全息底色 · 6位无框蜂窝阳极网 · 连续阴极丝放电辉光 · 天气/番茄钟
  */
 
 #include <stdint.h>
@@ -58,7 +58,6 @@ public:
   enum Mode : uint8_t {
     MODE_CLOCK = 0,
     MODE_POMO = 1,
-    MODE_WORLDLINE = 2,
   };
 
   enum PomoStatus : uint8_t {
@@ -111,7 +110,6 @@ public:
   bool hasDeadline = false;
   double deadlineMs = 0.0;
 
-  char worldline[7] = "104859";
   char digits[7] = "000000";
   char previous[7] = "000000";
   double changedAtMs[6] = { -1e12, -1e12, -1e12, -1e12, -1e12, -1e12 };
@@ -277,7 +275,6 @@ public:
     remainingMs = preset * MINUTE_MS;
     hasDeadline = false;
     deadlineMs = 0.0;
-    memcpy(worldline, "104859", 7);
     rollAtMs = -1e12;
     highlightAtMs = -1e12;
     finishedAtMs = -1e12;
@@ -307,10 +304,6 @@ public:
       int mm = std::clamp(seconds / 60, 0, 99);
       int ss = std::clamp(seconds % 60, 0, 59);
       snprintf(out, 7, "00%02d%02d", mm, ss);
-      return;
-    }
-    if (mode == MODE_WORLDLINE) {
-      memcpy(out, worldline, 7);
       return;
     }
     int hh = std::clamp(lastIn.hour, 0, 23);
@@ -344,15 +337,7 @@ public:
   }
 
   void roll(bool randomize = false, bool highlight = false) {
-    if (randomize && mode == MODE_WORLDLINE) {
-      uint32_t frac = nextRand() % 100000u;
-      char nextWl[7];
-      snprintf(nextWl, sizeof(nextWl), "%c%05u", worldline[0], (unsigned)frac);
-      if (strcmp(nextWl, worldline) == 0) {
-        nextWl[5] = (char)('0' + (((nextWl[5] - '0') + 1) % 10));
-      }
-      memcpy(worldline, nextWl, 7);
-    }
+    (void)randomize;
     rollAtMs = timeMs;
     if (highlight) highlightAtMs = timeMs;
     updateDigits();
@@ -411,8 +396,6 @@ public:
     if (mode == MODE_POMO) {
       controlPomo("toggle", preset);
       highlightAtMs = timeMs;
-    } else if (mode == MODE_WORLDLINE) {
-      roll(true, true);
     } else {
       roll(false, true);
     }
@@ -420,13 +403,12 @@ public:
 
   void onSecondary() {
     if (mode == MODE_CLOCK) setMode(MODE_POMO);
-    else if (mode == MODE_POMO) setMode(MODE_WORLDLINE);
     else setMode(MODE_CLOCK);
     highlightAtMs = timeMs;
   }
 
   void onKnock() {
-    roll(true, true);
+    roll(false, true);
   }
   struct SavedStateV1 { uint32_t magic; Mode mode; int themeIdx, preset; PomoStatus pomoStatus; double remainingMs; };
   struct SavedState { uint32_t magic; Mode mode; int themeIdx, preset; PomoStatus pomoStatus; double remainingMs; WeatherState weather; };
@@ -443,7 +425,7 @@ public:
     if (v1.magic != 0x4E495801u && v1.magic != 0x4E495802u) return;
     themeIdx = (v1.themeIdx >= 0 && v1.themeIdx < 4) ? v1.themeIdx : 0;
     preset = (v1.preset > 0 && v1.preset <= 120) ? v1.preset : 25;
-    if (v1.mode <= MODE_WORLDLINE) mode = v1.mode;
+    mode = (v1.mode == MODE_POMO) ? MODE_POMO : MODE_CLOCK;
     if (v1.pomoStatus <= POMO_FINISHED) pomoStatus = v1.pomoStatus;
     if (isfinite(v1.remainingMs) && v1.remainingMs >= 0.0 && v1.remainingMs <= 120.0 * MINUTE_MS) {
       remainingMs = v1.remainingMs;
@@ -481,11 +463,10 @@ public:
     } else if (strcmp(cmd, "mode") == 0 || strcmp(cmd, "nixie_mode") == 0 || strcmp(cmd, "set_mode") == 0) {
       if (strcmp(v, "clock") == 0) setMode(MODE_CLOCK);
       else if (strcmp(v, "pomo") == 0) setMode(MODE_POMO);
-      else if (strcmp(v, "worldline") == 0) setMode(MODE_WORLDLINE);
       else onSecondary();
       highlightAtMs = timeMs;
     } else if (strcmp(cmd, "roll") == 0) {
-      roll(true, true);
+      roll(false, true);
     } else if (strcmp(cmd, "pomo") == 0) {
       int p = preset;
       const char* colon = strchr(v, ':');
@@ -946,8 +927,6 @@ public:
       char pomoBuf[8];
       formatPomo(remainingMs, pomoBuf);
       snprintf(caption, sizeof(caption), "POMO %s", pomoBuf);
-    } else if (mode == MODE_WORLDLINE) {
-      snprintf(caption, sizeof(caption), "WORLDLINE");
     } else {
       int mIdx = std::clamp(in.month - 1, 0, 11);
       int dVal = std::clamp(in.day, 1, 31);
@@ -955,8 +934,7 @@ public:
       snprintf(caption, sizeof(caption), "%s %02d %s", MONTHS[mIdx], dVal, DAYS[wIdx]);
     }
 
-    double flicker = (mode == MODE_WORLDLINE && !isRolling()) ? fmod(timeMs, 11300.0) : 0.0;
-    float baseLight = (flicker > 11200.0) ? 0.83f : 1.0f;
+    float baseLight = 1.0f;
     float beat = 0.8f + 0.2f * expf(-5.0f * secFrac);
 
     ctx.save();
@@ -969,7 +947,7 @@ public:
       ctx.scale(1.0f, -1.0f);
     }
 
-    const int sepCount = (mode == MODE_WORLDLINE) ? 1 : 2;
+    const int sepCount = 2;
     const float normalGap = 4.0f;
     const float separatorGap = 17.0f;
     const float span = 6.0f * PANEL_W + 5.0f * normalGap + sepCount * (separatorGap - normalGap);
@@ -984,7 +962,7 @@ public:
       drawNixiePanel(ctx, dCur, left + PANEL_W * 0.5f, y, theme, dPrev, fade, light, !in.mirror);
       left += PANEL_W;
 
-      bool hasSep = (mode == MODE_WORLDLINE) ? (i == 0) : (i == 1 || i == 3);
+      bool hasSep = (i == 1 || i == 3);
       if (hasSep) {
         drawSeparator(ctx, left + separatorGap * 0.5f, y + 24.0f, theme, beat);
         left += separatorGap;

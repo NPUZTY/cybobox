@@ -19,6 +19,8 @@ static constexpr int PIN_LCD_SCK   = 12;
 static constexpr int PIN_LCD_RST   = 14;
 static constexpr int PIN_LCD_TE    = 15;
 static constexpr int PIN_BL_PWM    = 21;
+static constexpr int PIN_BAT_ADC   = 4;   // 主机 R2.2: BAT+ 经 R24/R25 (100k+100k) 1:1 分压
+static constexpr int PIN_VBUS_DET  = 5;   // 主机 R2.2: VBUS 经 R22/R23 (100k+100k) 1:1 分压
 
 static constexpr uint8_t MPU6050_ADDR = 0x68;
 
@@ -48,6 +50,11 @@ float stat_render_ms = 0.0f;
 float current_fps = 30.0f;
 bool usb_host_connected = false;
 uint32_t last_usb_check_ms = 0;
+bool battery_valid = false;        // 是否读到有效锂电池分压 (主机 R2.2)
+bool battery_charging = false;     // USB VBUS 在线或原生 USB 连接
+uint8_t battery_pct = 100;         // 滤波后电量百分比 0..100
+float battery_volts = 0.0f;        // 滤波后电池电压 (V)
+uint32_t last_bat_check_ms = 0;
 WebServer server(80);
 Preferences prefs;
 
@@ -74,9 +81,10 @@ bool panel_sleeping = false;
 uint32_t last_user_activity_ms = 0;
 float boot_ip_banner_timer = 4.2f;
 float ap_banner_timer = 0.0f;
+BootSplash g_boot_splash;
 
 bool ffat_ready = false;                         // FFat 文件分区挂载状态（供 Lua 动态应用商店、电子相册与今日事项持久化）
-static constexpr int MAX_TOTAL_APPS        = 24; // 13 款原生 C++ 旗舰应用 + 最多 11 款动态安装的 Lua 全息应用
+static constexpr int MAX_TOTAL_APPS        = 24; // 14 款原生 C++ 旗舰应用 + 最多 10 款动态安装的 Lua 全息应用
 static constexpr int MAX_ENABLED_APPS_HARD = 24; // 主桌面最多支持同时挂载 24 个应用
 HostAppDesc g_app_storage[MAX_TOTAL_APPS];
 HostAppDesc* g_builtin_backup = nullptr;
@@ -103,6 +111,47 @@ volatile bool g_weather_save_pending = false;
 uint32_t g_weather_last_sync_ms = 0;
 volatile uint32_t g_weather_rev = 0;
 void triggerWeatherSyncAsync();
+
+// ===== 全局实时歌词同步快照缓存 (PSRAM 按需懒分配，零内部 DRAM .bss 占用，供 Lua sys.lyric() 随时读取) =====
+struct LyricSyncSnapshot {
+  bool synced = false;
+  bool playing = true;
+  float progress = 0.0f;
+  uint32_t updatedMs = 0;
+  char title[96] = {0};
+  char artist[80] = {0};
+  char prev[128] = {0};
+  char line0[128] = {0};
+  char line1[128] = {0};
+  char next[128] = {0};
+};
+LyricSyncSnapshot* g_lyric_snap = nullptr;
+
+inline void updateGlobalLyricSnapshot(const char* t, const char* a, const char* pr,
+                                      const char* l0, const char* l1, const char* nx,
+                                      float prog, bool pl) {
+  if (!g_lyric_snap) {
+    g_lyric_snap = (LyricSyncSnapshot*)ps_malloc(sizeof(LyricSyncSnapshot));
+    if (!g_lyric_snap) g_lyric_snap = (LyricSyncSnapshot*)malloc(sizeof(LyricSyncSnapshot));
+    if (!g_lyric_snap) return;
+    memset(g_lyric_snap, 0, sizeof(LyricSyncSnapshot));
+  }
+  auto cp = [](char* dst, size_t cap, const char* src) {
+    if (!src) { dst[0] = '\0'; return; }
+    strncpy(dst, src, cap - 1);
+    dst[cap - 1] = '\0';
+  };
+  cp(g_lyric_snap->title,  sizeof(g_lyric_snap->title),  t);
+  cp(g_lyric_snap->artist, sizeof(g_lyric_snap->artist), a);
+  cp(g_lyric_snap->prev,   sizeof(g_lyric_snap->prev),   pr);
+  cp(g_lyric_snap->line0,  sizeof(g_lyric_snap->line0),  l0);
+  cp(g_lyric_snap->line1,  sizeof(g_lyric_snap->line1),  l1);
+  cp(g_lyric_snap->next,   sizeof(g_lyric_snap->next),   nx);
+  g_lyric_snap->progress  = prog;
+  g_lyric_snap->playing   = pl;
+  g_lyric_snap->updatedMs = millis();
+  g_lyric_snap->synced    = true;
+}
 
 char toast_text[96] = {0};
 float toast_timer = 0.0f;

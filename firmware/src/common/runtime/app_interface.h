@@ -259,6 +259,8 @@ inline void applyDefaultTipsForId(HostAppDesc& d) {
     d.shortName = "全息相册"; d.primaryTip = "下一张照片"; d.secondTip = "切换相框样式"; d.knockTip = "启停自动轮播";
   } else if (strcmp(d.id, "todo") == 0) {
     d.shortName = "今日事项"; d.primaryTip = "勾选/取消待办"; d.secondTip = "切换全部/未完成"; d.knockTip = "跳至下条未完成";
+  } else if (strcmp(d.id, "xmas") == 0) {
+    d.shortName = "圣诞树"; d.primaryTip = "召唤圣诞老人驯鹿"; d.secondTip = "切换圣诞光带配色"; d.knockTip = "触发星光螺旋波浪";
   }
 }
 

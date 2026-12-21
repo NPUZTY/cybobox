@@ -264,6 +264,21 @@ inline void drawCarouselIcon(
       ctx.lineTo(cx + r * 0.72f, ry);
       ctx.stroke();
     }
+  } else if (!strcmp(id,"xmas")) {
+    // 流金螺旋圣诞树矢量图标
+    ctx.beginPath();
+    ctx.moveTo(cx, cy - r * 0.74f);
+    ctx.lineTo(cx - r * 0.68f, cy + r * 0.56f);
+    ctx.lineTo(cx + r * 0.68f, cy + r * 0.56f);
+    ctx.closePath();
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(cx - r * 0.36f, cy - r * 0.08f);
+    ctx.quadraticCurveTo(cx, cy + r * 0.08f, cx + r * 0.42f, cy - r * 0.16f);
+    ctx.moveTo(cx - r * 0.56f, cy + r * 0.30f);
+    ctx.quadraticCurveTo(cx, cy + r * 0.46f, cx + r * 0.58f, cy + r * 0.22f);
+    ctx.stroke();
+    Holo3D::disc(ctx, cx, cy - r * 0.80f, fmaxf(1.4f, r * 0.16f), "#ffe48a", 0.98f);
   } else if (strcmp(id, "bri") == 0) {
     // 太阳光芒亮度图标
     ctx.beginPath();
@@ -413,17 +428,156 @@ struct HomeCarouselViewState {
   // 供「系统设置」卡片的动态迷你仪表盘预览实时显示当前参数
   uint8_t brightnessPct = 80;
   bool wifiEnabled = true;
+  bool wifiConnected = false;
   uint8_t powerMode = 0;
   uint8_t madctlIdx = 0;
   bool muted = false;
   bool dndEnabled = false;
   uint8_t volumePct = 70;
+  bool batteryValid = false;
+  bool batteryCharging = false;
+  uint8_t batteryPct = 100;
   const char* ipStr = "192.168.4.1";
   const char* wifiStatusStr = nullptr;
   const char* apPassStr = nullptr;
   float slideOffsetX = 0.0f;
   bool thumbBlitted = false;
 };
+
+inline void drawCarouselStatusBar(CyberCanvas::Canvas2D& ctx, const HomeCarouselViewState& st, float uiAlpha) {
+  // 左上角极简状态栏：Wi-Fi + 音量/静音喇叭 + 带内部数字的电池（与右上角页码左右对称）
+  const float cy = 14.0f;
+
+  // 1. Wi-Fi 微型电波图标 (x ≈ 16)
+  {
+    const float cx = 16.0f;
+    const float baseY = cy + 3.6f;
+    const char* wCol = !st.wifiEnabled ? "#546c7d"
+                      : (st.wifiConnected ? "#00ebff" : "#ffc94d");
+    ctx.globalAlpha = uiAlpha * (st.wifiEnabled ? 0.95f : 0.72f);
+    Holo3D::disc(ctx, cx, baseY, 1.15f, wCol, 0.95f);
+    ctx.strokeStyle = wCol;
+    ctx.lineWidth = 1.25f;
+    for (int k = 1; k <= 3; k++) {
+      float rr = 2.1f + k * 2.15f;
+      ctx.beginPath();
+      ctx.arc(cx, baseY, rr, -CyberCanvas::PI_F * 0.77f, -CyberCanvas::PI_F * 0.23f);
+      ctx.stroke();
+    }
+    if (!st.wifiEnabled) {
+      ctx.strokeStyle = "#ff5c9c";
+      ctx.lineWidth = 1.35f;
+      ctx.beginPath();
+      ctx.moveTo(cx - 5.2f, cy - 4.2f);
+      ctx.lineTo(cx + 5.2f, cy + 4.4f);
+      ctx.stroke();
+    }
+  }
+
+  // 2. 音量 / 静音喇叭微型图标 (x ≈ 34)
+  {
+    const float cx = 33.5f;
+    const uint8_t effVol = (st.muted || st.dndEnabled) ? 0 : st.volumePct;
+    const bool isMuted = (effVol == 0);
+    const char* sCol = isMuted ? "#7a95a8" : "#3cff96";
+
+    ctx.globalAlpha = uiAlpha * (isMuted ? 0.85f : 0.95f);
+    ctx.fillStyle = sCol;
+    ctx.beginPath();
+    ctx.moveTo(cx - 4.6f, cy - 2.0f);
+    ctx.lineTo(cx - 2.2f, cy - 2.0f);
+    ctx.lineTo(cx + 0.6f, cy - 4.4f);
+    ctx.lineTo(cx + 0.6f, cy + 4.4f);
+    ctx.lineTo(cx - 2.2f, cy + 2.0f);
+    ctx.lineTo(cx - 4.6f, cy + 2.0f);
+    ctx.closePath();
+    ctx.fill();
+
+    if (isMuted) {
+      // 静音 / 勿扰：清晰珊瑚粉叉号
+      ctx.strokeStyle = "#ff5c9c";
+      ctx.lineWidth = 1.35f;
+      ctx.beginPath();
+      ctx.moveTo(cx + 2.5f, cy - 2.5f);
+      ctx.lineTo(cx + 6.3f, cy + 2.5f);
+      ctx.moveTo(cx + 6.3f, cy - 2.5f);
+      ctx.lineTo(cx + 2.5f, cy + 2.5f);
+      ctx.stroke();
+    } else {
+      // 有声模式：按音量显示 1~2 道声波弧
+      ctx.strokeStyle = "#3cff96";
+      ctx.lineWidth = 1.2f;
+      ctx.beginPath();
+      ctx.arc(cx + 0.9f, cy, 2.9f, -0.68f, 0.68f);
+      ctx.stroke();
+      if (effVol > 50) {
+        ctx.beginPath();
+        ctx.arc(cx + 0.9f, cy, 5.2f, -0.74f, 0.74f);
+        ctx.stroke();
+      }
+    }
+  }
+
+  // 3. 带内部数字的胶囊电池图标 (x = 46..72, 高 12px)
+  {
+    const float bx = 46.0f;
+    const float by = cy - 6.0f;
+    const float bw = 24.0f;
+    const float bh = 12.0f;
+    const uint8_t pct = (st.batteryPct > 100) ? 100 : st.batteryPct;
+    const bool hasReading = (st.batteryValid || st.batteryCharging);
+    const char* fillCol = !hasReading ? "#5a7384"
+                         : (st.batteryCharging ? "#3cff96"
+                         : (pct <= 20 ? "#ff5c7c"
+                         : (pct <= 50 ? "#ffc94d" : "#3cff96")));
+    const char* borderCol = st.batteryCharging ? "#3cff96"
+                           : (hasReading && pct <= 20 ? "#ff5c7c" : "#8cb4c9");
+
+    // 内部柔和电量填充条（留出边框余量，保持高对比度）
+    if (hasReading && pct > 0) {
+      float fillW = fmaxf(2.0f, (bw - 3.0f) * (pct / 100.0f));
+      ctx.globalAlpha = uiAlpha * 0.42f;
+      ctx.fillStyle = fillCol;
+      traceRoundRect(ctx, bx + 1.5f, by + 1.5f, fillW, bh - 3.0f, 1.5f);
+      ctx.fill();
+    }
+
+    // 电池圆角外框 + 右侧正极小帽
+    ctx.globalAlpha = uiAlpha * 0.92f;
+    ctx.strokeStyle = borderCol;
+    ctx.lineWidth = 1.15f;
+    traceRoundRect(ctx, bx, by, bw, bh, 2.5f);
+    ctx.stroke();
+
+    ctx.fillStyle = borderCol;
+    ctx.fillRect(bx + bw + 0.8f, cy - 2.3f, 2.0f, 4.6f);
+
+    // 电池内部居中电量数字 (如 86 / 100 / --)
+    char bbuf[8];
+    if (hasReading) snprintf(bbuf, sizeof(bbuf), "%u", (unsigned)pct);
+    else snprintf(bbuf, sizeof(bbuf), "--");
+
+    ctx.globalAlpha = uiAlpha;
+    ctx.setFont(pct >= 100 && hasReading ? "bold 7px monospace" : "bold 8px monospace");
+    ctx.setTextAlign("center");
+    ctx.setTextBaseline("middle");
+    ctx.fillStyle = "#ffffff";
+    ctx.fillText(bbuf, bx + bw * 0.5f, cy + 0.4f);
+
+    // 充电中：正极右侧亮一颗极小青绿闪电
+    if (st.batteryCharging) {
+      const float lx = bx + bw + 6.0f;
+      ctx.strokeStyle = "#3cff96";
+      ctx.lineWidth = 1.2f;
+      ctx.beginPath();
+      ctx.moveTo(lx + 0.8f, cy - 4.0f);
+      ctx.lineTo(lx - 1.5f, cy + 0.2f);
+      ctx.lineTo(lx + 0.5f, cy + 0.2f);
+      ctx.lineTo(lx - 0.9f, cy + 4.1f);
+      ctx.stroke();
+    }
+  }
+}
 
 inline void drawHomeCarouselOverlay(CyberCanvas::Canvas2D& ctx, uint16_t* fb, const HomeCarouselViewState& st) {
   const bool isSettingsCard = (st.selectedIdx >= st.appCount);
@@ -511,10 +665,7 @@ inline void drawHomeCarouselOverlay(CyberCanvas::Canvas2D& ctx, uint16_t* fb, co
   ctx.fillStyle = "#00ebff";
   ctx.fillText(idxBadge, LCD_W - 10.0f, 14.0f);
 
-  ctx.setFont("9px sans-serif");
-  ctx.setTextAlign("left");
-  ctx.fillStyle = "#3cff96";
-  ctx.fillText(isSettingsCard ? "内置控制" : "动态预览", 10.0f, 14.0f);
+  drawCarouselStatusBar(ctx, st, uiAlpha);
 
   // 3. 左右相邻卡片悬浮矢量图标 + 左右摇杆箭头（纯黑透明镂空，去掉方框底板）
   const float sideW = 56.0f, sideH = 74.0f, sideY = cardY + (cardH - sideH) * 0.5f;

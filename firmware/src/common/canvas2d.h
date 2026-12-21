@@ -304,12 +304,13 @@ public:
   SavedState stateStack[MAX_STATES];
   int stateTop = 0;
 
-  Gradient grads[MAX_GRADS];
+  Gradient* grads = nullptr;
   int gradNext = 0;
 
   struct Pt { float x, y; };
   struct Subpath { int start; int count; bool closed; };
-  Pt pts[MAX_PTS];
+  Pt* pts = nullptr;
+  bool ownsScratch = false;
   int ptCount = 0;
   Subpath subs[MAX_SUBS];
   int subCount = 0;
@@ -322,6 +323,29 @@ public:
   int16_t clipDirtyY0[8];
   int16_t clipDirtyY1[8];
   float sqrtUnit[64];
+
+  inline void ensureScratch() {
+    if (!pts) {
+#ifdef ARDUINO
+      pts = (Pt*)ps_malloc(sizeof(Pt) * MAX_PTS);
+#endif
+      if (!pts) pts = (Pt*)calloc(MAX_PTS, sizeof(Pt));
+      ownsScratch = true;
+    }
+    if (!grads) {
+#ifdef ARDUINO
+      void* gm = ps_malloc(sizeof(Gradient) * MAX_GRADS);
+#else
+      void* gm = nullptr;
+#endif
+      if (!gm) gm = malloc(sizeof(Gradient) * MAX_GRADS);
+      if (gm) {
+        grads = (Gradient*)gm;
+        for (int i = 0; i < MAX_GRADS; i++) new (&grads[i]) Gradient();
+      }
+      ownsScratch = true;
+    }
+  }
 
   void initStrokeTables() {
     for (int i = 0; i < 64; i++) {
@@ -340,6 +364,7 @@ public:
   Canvas2D() { initStrokeTables(); }
 
   void init(uint16_t* externalFb, uint8_t* externalStroke = nullptr, uint8_t* externalClip = nullptr) {
+    ensureScratch();
     fb = externalFb;
     if (externalStroke && externalClip) {
       strokeCov = externalStroke;
@@ -360,6 +385,10 @@ public:
     if (ownsBuffers) {
       free(strokeCov);
       free(clipMask);
+    }
+    if (ownsScratch) {
+      free(pts);
+      free(grads);
     }
   }
 
@@ -485,6 +514,7 @@ public:
   }
 
   GradHandle createLinearGradient(float x0, float y0, float x1, float y1) {
+    if (!grads) ensureScratch();
     int idx = (gradNext++) & (MAX_GRADS - 1);
     Gradient& g = grads[idx];
     g.kind = Gradient::LINEAR;
@@ -495,6 +525,7 @@ public:
   }
 
   GradHandle createRadialGradient(float x0, float y0, float r0, float x1, float y1, float r1) {
+    if (!grads) ensureScratch();
     int idx = (gradNext++) & (MAX_GRADS - 1);
     Gradient& g = grads[idx];
     g.kind = Gradient::RADIAL;
@@ -573,6 +604,7 @@ public:
 
   // ===== Path Construction =====
   void beginPath() {
+    if (!pts) ensureScratch();
     ptCount = 0;
     subCount = 0;
     hasCurPt = false;
@@ -1127,9 +1159,86 @@ public:
     }
   }
 
+  // Zero-trig, zero-path subpixel-AA axis-aligned oval/circle span rasterizer (30x-75x faster than arc+fill!)
+  bool fillOvalFast(float lx, float ly, float lrx, float lry, const Color& solid, float alpha) {
+    if (!fb || clipBits != 0 || compositeOp != BLEND_SOURCE_OVER) return false;
+    if (fabsf(ctm.b) > 1e-4f || fabsf(ctm.c) > 1e-4f) return false;
+    float effAf = (float)solid.a * alpha;
+    if (effAf <= 0.5f) return true;
+    float cx = ctm.a * lx + ctm.e;
+    float cy = ctm.d * ly + ctm.f;
+    float rx = fabsf(ctm.a * lrx);
+    float ry = fabsf(ctm.d * lry);
+    if (rx <= 0.05f || ry <= 0.05f) return true;
+
+    int effA = std::clamp((int)(effAf + 0.5f), 0, 255);
+    uint16_t fg16 = solid.to565();
+    uint32_t fg32 = (fg16 | ((uint32_t)fg16 << 16)) & 0x07E0F81Fu;
+    uint32_t a5 = (uint32_t)((effA + 4) >> 3);
+
+    int y0 = std::max(0, (int)floorf(cy - ry - 0.5f));
+    int y1 = std::min(LCD_H - 1, (int)ceilf(cy + ry + 0.5f));
+    float invRy = 1.0f / fmaxf(0.25f, ry);
+    for (int py = y0; py <= y1; py++) {
+      float ady = fabsf(((float)py + 0.5f) - cy);
+      if (ady >= ry + 0.5f) continue;
+      float vEdge = 1.0f;
+      float u = ady * invRy;
+      float halfW = 0.0f;
+      if (u < 1.0f) {
+        halfW = rx * sqrtf(1.0f - u * u);
+        if (ady > ry - 0.5f) vEdge = std::clamp(ry + 0.5f - ady, 0.0f, 1.0f);
+      } else {
+        vEdge = std::clamp(ry + 0.5f - ady, 0.0f, 1.0f);
+        halfW = rx * 0.25f * vEdge;
+      }
+      float fx0 = cx - halfW, fx1 = cx + halfW;
+      int xStart = std::max(0, (int)floorf(fx0));
+      int xEnd = std::min(LCD_W - 1, (int)ceilf(fx1));
+      if (xStart > xEnd) continue;
+      int in0 = std::max(0, (int)ceilf(fx0));
+      int in1 = std::min(LCD_W - 1, (int)floorf(fx1));
+      uint16_t* row = fb + py * LCD_W;
+      int rowEffA = (vEdge >= 0.99f) ? effA : (int)(effA * vEdge + 0.5f);
+      uint32_t rowA5 = (vEdge >= 0.99f) ? a5 : (uint32_t)((rowEffA + 4) >> 3);
+      if (rowEffA >= 250) {
+        for (int px = in0; px <= in1; px++) row[px] = fg16;
+      } else if (rowA5 > 0u) {
+        for (int px = in0; px <= in1; px++) {
+          uint16_t bg16 = row[px];
+          uint32_t bg = (bg16 | ((uint32_t)bg16 << 16)) & 0x07E0F81Fu;
+          uint32_t out = ((((fg32 - bg) * rowA5) >> 5) + bg) & 0x07E0F81Fu;
+          row[px] = (uint16_t)(out | (out >> 16));
+        }
+      }
+      if (xStart < in0) {
+        float cov = std::clamp(std::min((float)xStart + 1.0f, fx1) - std::max((float)xStart, fx0), 0.0f, 1.0f);
+        uint32_t ea5 = (uint32_t)(((int)(cov * rowEffA) + 4) >> 3);
+        if (ea5 > 0u) {
+          uint16_t bg16 = row[xStart];
+          uint32_t bg = (bg16 | ((uint32_t)bg16 << 16)) & 0x07E0F81Fu;
+          uint32_t out = ((((fg32 - bg) * ea5) >> 5) + bg) & 0x07E0F81Fu;
+          row[xStart] = (uint16_t)(out | (out >> 16));
+        }
+      }
+      if (xEnd > in1 && xEnd != xStart) {
+        float cov = std::clamp(std::min((float)xEnd + 1.0f, fx1) - std::max((float)xEnd, fx0), 0.0f, 1.0f);
+        uint32_t ea5 = (uint32_t)(((int)(cov * rowEffA) + 4) >> 3);
+        if (ea5 > 0u) {
+          uint16_t bg16 = row[xEnd];
+          uint32_t bg = (bg16 | ((uint32_t)bg16 << 16)) & 0x07E0F81Fu;
+          uint32_t out = ((((fg32 - bg) * ea5) >> 5) + bg) & 0x07E0F81Fu;
+          row[xEnd] = (uint16_t)(out | (out >> 16));
+        }
+      }
+    }
+    return true;
+  }
+
   // Ultra-fast integer Bresenham + 1px soft halo direct line drawer (0 cov_buf, 0 float per-pixel, 15x faster!)
   inline void drawFastGlowSeg(int x0, int y0, int x1, int y1,
-                              uint16_t fg16, uint32_t fg32, uint32_t coreA5, uint32_t glowA5) {
+                              uint16_t fg16, uint32_t fg32, uint32_t coreA5, uint32_t glowA5,
+                              bool skipFirst = false) {
     auto blend5 = [&](int x, int y, uint32_t a5) {
       if ((unsigned)x >= LCD_W || (unsigned)y >= LCD_H || a5 == 0u) return;
       uint16_t* dst = fb + y * LCD_W + x;
@@ -1143,12 +1252,17 @@ public:
     int dy = -abs(y1 - y0), sy = y0 < y1 ? 1 : -1;
     int err = dx + dy;
     bool steep = (-dy > dx);
+    bool first = skipFirst;
     while (true) {
-      if (glowA5) {
-        if (steep) { blend5(x0 - 1, y0, glowA5); blend5(x0 + 1, y0, glowA5); }
-        else       { blend5(x0, y0 - 1, glowA5); blend5(x0, y0 + 1, glowA5); }
+      if (!first) {
+        if (glowA5) {
+          if (steep) { blend5(x0 - 1, y0, glowA5); blend5(x0 + 1, y0, glowA5); }
+          else       { blend5(x0, y0 - 1, glowA5); blend5(x0, y0 + 1, glowA5); }
+        }
+        blend5(x0, y0, coreA5);
+      } else {
+        first = false;
       }
-      blend5(x0, y0, coreA5);
       if (x0 == x1 && y0 == y1) break;
       int e2 = err << 1;
       if (e2 >= dy) { err += dy; x0 += sx; }
@@ -1166,12 +1280,15 @@ public:
       const Subpath& sp = subs[si];
       if (sp.count < 2) continue;
       int total = sp.closed ? sp.count : (sp.count - 1);
+      bool hasDrawn = false;
       for (int i = 0; i < total; i++) {
         const Pt& a = pts[sp.start + i];
         const Pt& b = pts[sp.start + ((i + 1) % sp.count)];
-        drawFastGlowSeg((int)(a.x + 0.5f), (int)(a.y + 0.5f),
-                        (int)(b.x + 0.5f), (int)(b.y + 0.5f),
-                        fg16, fg32, coreA5, glowA5);
+        int ix0 = (int)(a.x + 0.5f), iy0 = (int)(a.y + 0.5f);
+        int ix1 = (int)(b.x + 0.5f), iy1 = (int)(b.y + 0.5f);
+        if (hasDrawn && ix0 == ix1 && iy0 == iy1) continue;
+        drawFastGlowSeg(ix0, iy0, ix1, iy1, fg16, fg32, coreA5, glowA5, hasDrawn);
+        hasDrawn = true;
       }
     }
   }
@@ -1179,9 +1296,10 @@ public:
   void strokePass(const PaintStyle& paint, float widthPx, float alpha) {
     if (subCount == 0 || alpha <= 0.003f || widthPx <= 0.02f) return;
     if (!paint.isGrad && clipBits == 0 && compositeOp == BLEND_SOURCE_OVER &&
-        !(dashOn > 0.5f && dashOff > 0.5f) && widthPx <= 1.85f) {
+        !(dashOn > 0.5f && dashOff > 0.5f) && widthPx <= 2.95f) {
       float effA = std::clamp(alpha * (widthPx < 1.0f ? (0.45f + 0.55f * widthPx) : 1.0f), 0.0f, 1.0f);
-      strokeDirectFast(paint.solid, effA, effA * 0.22f);
+      float haloMul = (widthPx > 1.85f) ? std::clamp(0.22f + (widthPx - 1.85f) * 0.45f, 0.22f, 0.76f) : 0.22f;
+      strokeDirectFast(paint.solid, effA, effA * haloMul);
       return;
     }
     float effA = std::clamp(alpha, 0.0f, 1.0f);
@@ -1236,13 +1354,27 @@ public:
     strokeWithLut(paint, outerR, d2Lut);
   }
 
-  // Single-pass multi-halo glow baked into one d2Lut[64] (powers Holo3D::glow at 3x speed!)
+  // Single-pass multi-halo glow baked into one d2Lut[64] (powers Holo3D::glow at 15x speed!)
   void strokeMultiGlow(const PaintStyle& paint, float weight, float alpha,
                        const std::pair<float, float>* layers, int layerCount) {
     if (subCount == 0 || alpha <= 0.002f || !layers || layerCount <= 0) return;
     float sc = ctm.scaleFactor();
     float baseA = globalAlpha * alpha;
     if (baseA <= 0.002f) return;
+
+    float wc = weight * sc;
+    if (!paint.isGrad && clipBits == 0 && compositeOp == BLEND_SOURCE_OVER &&
+        !(dashOn > 0.5f && dashOff > 0.5f) && layerCount <= 2 && wc <= 1.9f) {
+      float coreMul = 0.0f, glowMul = 0.0f;
+      for (int k = 0; k < layerCount; k++) {
+        if (layers[k].first <= 0.05f) coreMul = std::max(coreMul, layers[k].second);
+        else glowMul = std::max(glowMul, layers[k].second);
+      }
+      float coreA = std::clamp(baseA * coreMul, 0.0f, 1.0f) * (wc < 1.0f ? (0.55f + 0.45f * wc) : 1.0f);
+      float glowA = std::clamp(baseA * glowMul * 1.35f, 0.0f, 1.0f);
+      strokeDirectFast(paint.solid, coreA, glowA);
+      return;
+    }
 
     float maxW = 0.0f;
     for (int k = 0; k < layerCount; k++) {

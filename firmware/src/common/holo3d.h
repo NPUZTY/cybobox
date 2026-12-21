@@ -363,6 +363,7 @@ static inline void line(Canvas2D& ctx, const std::vector<ProjPt>& points, const 
 
 static inline void disc(Canvas2D& ctx, float x, float y, float r, const CyberCanvas::PaintStyle& style, float alpha = 1.0f) {
   if (r <= 0.05f || alpha <= 0.002f) return;
+  if (!style.isGrad && ctx.fillOvalFast(x, y, r, r, style.solid, ctx.globalAlpha * alpha)) return;
   float prev = ctx.globalAlpha;
   ctx.beginPath();
   ctx.arc(x, y, r, 0.0f, TAU);

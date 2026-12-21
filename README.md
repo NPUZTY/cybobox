@@ -47,7 +47,7 @@
 ## 🚀 两种玩法：懒人直刷 vs 自己写代码烧录
 
 ### 1. 不想装编程软件？30 秒网页直接刷入
-1. 下载 [`firmware/cybobox-open-3in1-v1.0.0.bin`](./firmware/cybobox-open-3in1-v1.0.0.bin)。
+1. 下载 [`firmware/cybobox-open-3in1-v1.1.0.bin`](./firmware/cybobox-open-3in1-v1.1.0.bin)。
 2. 用电脑 Chrome 或 Edge 打开乐鑫官方刷机网页：**https://espressif.github.io/esptool-js/**
 3. Type-C 连上主板 → 点 `Connect` → **Flash Address 填 `0x0`** → 选择该 `.bin` 文件 → 点 `Program` 刷完即亮！（详见 [`firmware/FLASH_GUIDE.md`](./firmware/FLASH_GUIDE.md)）
 
@@ -83,7 +83,7 @@
 | [`hardware/gerber/Cybobox_Host_R2.2_Gerber.zip`](./hardware/gerber/Cybobox_Host_R2.2_Gerber.zip) | **单板 PCB 打板文件（Gerber）**，上传嘉立创选 `1.6mm` 双层板即可打样 |
 | [`hardware/bom/Cybobox_Host_R2.2_BOM_Full.csv`](./hardware/bom/Cybobox_Host_R2.2_BOM_Full.csv) | **BOM 物料清单**（含元器件参数、位号、立创编号及屏幕/电池/棱镜规格） |
 | [`hardware/reference/`](./hardware/reference/) | 主板正反面丝印位号图与 3D 实物渲染参考图 |
-| [`firmware/cybobox-open-3in1-v1.0.0.bin`](./firmware/cybobox-open-3in1-v1.0.0.bin) | **预编译好的开源 3合1 + Lua 引擎一体化固件**（起始地址 `0x0`） |
+| [`firmware/cybobox-open-3in1-v1.1.0.bin`](./firmware/cybobox-open-3in1-v1.1.0.bin) | **预编译好的开源 3合1 + Lua 引擎一体化固件**（起始地址 `0x0`） |
 | [`firmware/src/`](./firmware/src/) | **完整 C++ 底层框架、Lua 5.4 引擎与 3 款开源主题源码**（支持 Arduino 直接编译） |
 | [`firmware/DEV_AND_LUA_GUIDE.md`](./firmware/DEV_AND_LUA_GUIDE.md) | **Arduino 编译烧录教程 & Lua 全息 3D 接口开发手册** |
 

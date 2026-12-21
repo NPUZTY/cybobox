@@ -10,7 +10,9 @@
 
 ## 一、免编译玩转 Lua 全息脚本（0.8 秒实时上屏）
 
-只要你的盒子已经刷入了本仓库的固件（`cybobox-open-3in1-v1.0.0.bin` 或自行编译烧录），主控内部就已经运行着 **Lua 5.4 虚拟机 + Holo3D 硬件加速渲染库**。
+只要你的盒子已经刷入了本仓库的固件（`cybobox-open-3in1-v1.1.0.bin` 或自行编译烧录），主控内部就已经运行着 **Lua 5.4 虚拟机 + Holo3D / HoloBioAccel 32 位硬件浮点加速渲染库**。
+
+> 📦 **内置完整旗舰 Lua 移植示例**：[`src/examples/`](./src/examples/) 目录下除入门示例 [`hello_cube.lua`](./src/examples/hello_cube.lua) 外，还附带了 **1:1 满帧硬件加速版赛博鱼缸 [`aquarium.lua`](./src/examples/aquarium.lua)** 与 **辉光管天气时钟 [`nixie.lua`](./src/examples/nixie.lua)**，支持同名热覆盖内置应用（`--id aquarium` / `--id nixie`）免重刷直接修改上屏！
 
 ### 1. 怎么把自己写的 `.lua` 推上盒子？
 
@@ -96,6 +98,7 @@
   - `runtime/lcd_driver.h`：80MHz SPI + GDMA 屏幕满帧驱动与 PWM 背光控制
   - `runtime/imu_input.h`：Core 0 200Hz 独立六轴陀螺仪采样、轻倾摇杆与 1/2/3 连敲识别算法
   - `runtime/audio_synth.h`：I2S / PDM 多声道合成器与硬件静音控制
-  - `runtime/lua_app_engine.h`：Lua 5.4 虚拟机绑定、PSRAM 应用热加载与同名热覆盖引擎
+  - `runtime/aqua_holo_accel.h`：32 位硬件浮点全息生物 3D 运动学、凸包遮挡与 60Hz 鱼群物理加速算子库
+  - `runtime/lua_app_engine.h`：Lua 5.4 虚拟机绑定、PSRAM 应用热加载、静态底图缓存与同名热覆盖引擎
   - `runtime/web_ota.h` & `web_index.html`：手机端无线配网控制台、Lua 在线工坊与双兼容无线 OTA
 - [`src/apps/`](./src/apps/)：内置的 3 款开源 C++ 全息应用源码（`aquarium` 赛博鱼缸、`nixie` 赛博时钟、`flora` 赛博养花），你可以参考 `app_interface.h` 轻松编写并挂载自己的新 C++ 场景！

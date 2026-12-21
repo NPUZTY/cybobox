@@ -73,9 +73,10 @@
 
 
 // ===== 模块化开源底层框架分区入口 =====
-// 1. 平台无关层：应用接口契约 + 全息 UI 轮盘（macOS 仿真/视觉验收与 ESP32-S3 100% 共用）
+// 1. 平台无关层：应用接口契约 + 全息 UI 轮盘 + 开机动画（macOS 仿真/视觉验收与 ESP32-S3 100% 共用）
 #include "runtime/app_interface.h"
 #include "runtime/ui_carousel.h"
+#include "runtime/boot_splash.h"
 
 #ifdef ARDUINO
 // 2. ESP32-S3 硬件运行时分区：状态 / 音频 / 80MHz GDMA 屏幕 / 应用增删管理 / 200Hz IMU / Web & OTA
@@ -88,6 +89,43 @@
 #include "runtime/web_ota.h"
 
 namespace HostRuntime {
+
+// 主机 R2.2 真实锂电池电量 ADC (GPIO4, 100k+100k 1:1 分压) & USB 供电检测 (GPIO5, 100k+100k 1:1 分压)
+// 自动兼容旧版 R2.1 无分压电阻板卡（电压异常时回退为充电态/未知态，不跳乱数）
+static uint8_t voltsToLipoPct(float v) {
+  if (v <= 3.30f) return 0;
+  if (v >= 4.15f) return 100;
+  if (v < 3.60f) return (uint8_t)lroundf((v - 3.30f) / 0.30f * 15.0f);
+  if (v < 3.75f) return (uint8_t)lroundf(15.0f + (v - 3.60f) / 0.15f * 30.0f);
+  if (v < 3.92f) return (uint8_t)lroundf(45.0f + (v - 3.75f) / 0.17f * 30.0f);
+  return (uint8_t)lroundf(75.0f + (v - 3.92f) / 0.23f * 25.0f);
+}
+
+static void updateBatteryStatus(uint32_t nowMs, bool forceImmediate = false) {
+  if (!forceImmediate && (nowMs - last_bat_check_ms < 2000u)) return;
+  last_bat_check_ms = nowMs;
+
+  uint32_t batMvSum = 0;
+  uint32_t vbusMvSum = 0;
+  for (int i = 0; i < 8; i++) {
+    batMvSum  += (uint32_t)analogReadMilliVolts(PIN_BAT_ADC);
+    vbusMvSum += (uint32_t)analogReadMilliVolts(PIN_VBUS_DET);
+  }
+  const float batV  = (batMvSum  / 8.0f) * 2.0f / 1000.0f;
+  const float vbusV = (vbusMvSum / 8.0f) * 2.0f / 1000.0f;
+
+  battery_charging = usb_host_connected || (vbusV >= 3.40f && vbusV <= 5.80f);
+
+  if (batV >= 2.75f && batV <= 4.45f) {
+    battery_volts = battery_valid ? (battery_volts * 0.80f + batV * 0.20f) : batV;
+    battery_valid = true;
+    battery_pct   = voltsToLipoPct(battery_volts);
+  } else {
+    battery_valid = false;
+    battery_volts = 0.0f;
+    if (battery_charging) battery_pct = 100;
+  }
+}
 
 void setupMultiApp(HostAppDesc* apps, int count, int defaultIdx = 0) {
   int builtinN = constrain(count, 1, MAX_TOTAL_APPS);
@@ -109,11 +147,15 @@ void setupMultiApp(HostAppDesc* apps, int count, int defaultIdx = 0) {
   pinMode(PIN_AMP_SD, OUTPUT);
   digitalWrite(PIN_AMP_SD, LOW);
   pinMode(PIN_USER_SW, INPUT_PULLUP);
+  analogReadResolution(12);
+  analogSetPinAttenuation(PIN_BAT_ADC, ADC_11db);
+  analogSetPinAttenuation(PIN_VBUS_DET, ADC_11db);
 
   Serial.begin(115200);
   delay(120);
   usb_host_connected = isUsbHostConnected();
   last_usb_check_ms = millis();
+  updateBatteryStatus(last_usb_check_ms, true);
 #ifdef CYBER_BATTERY_ECO
   setCpuFrequencyMhz(usb_host_connected ? 240 : 160);
 #endif
@@ -157,14 +199,6 @@ void setupMultiApp(HostAppDesc* apps, int count, int defaultIdx = 0) {
   canvas.init(spi_fb, cov_buf, clp_buf);
   canvas.fillStyle = "#000000";
   canvas.fillRect(0, 0, LCD_W, LCD_H);
-  canvas.setFont("12px sans-serif");
-  canvas.setTextAlign("center");
-  canvas.setTextBaseline("middle");
-  canvas.fillStyle = "#00ebff";
-  canvas.fillText(CYBER_APP_NAME, LCD_W / 2, 110);
-  canvas.setFont("10px monospace");
-  canvas.fillStyle = "#4d8a9e";
-  canvas.fillText("INITIALIZING HOLO3D ENGINE...", LCD_W / 2, 132);
   work_fb = spi_fb;
   lcdFlush();
 
@@ -185,6 +219,7 @@ void setupMultiApp(HostAppDesc* apps, int count, int defaultIdx = 0) {
 
   // Wi-Fi + 多应用常驻预留 >=136KB 内部 DRAM（优先保 work_fb 放 SRAM，cov_buf 放 OPI PSRAM，彻底杜绝开机/切应用 OOM 重启）
   constexpr size_t RESERVE_INTERNAL = 136 * 1024;
+  constexpr size_t RESERVE_COV_INTERNAL = 128 * 1024;
   constexpr size_t FB_BYTES = LCD_W * LCD_H * sizeof(uint16_t);
   constexpr size_t COV_BYTES = LCD_W * LCD_H;
   bool work_in_sram = false;
@@ -204,7 +239,7 @@ void setupMultiApp(HostAppDesc* apps, int count, int defaultIdx = 0) {
 
   freeIntTotal = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
   freeIntBlock = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-  if (freeIntTotal >= (COV_BYTES + RESERVE_INTERNAL) && freeIntBlock >= COV_BYTES) {
+  if (freeIntTotal >= (COV_BYTES + RESERVE_COV_INTERNAL) && freeIntBlock >= COV_BYTES) {
     uint8_t* sram_cov = (uint8_t*)heap_caps_malloc(COV_BYTES, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     if (sram_cov) {
       free(cov_buf);
@@ -257,7 +292,7 @@ void setupMultiApp(HostAppDesc* apps, int count, int defaultIdx = 0) {
 
   registerWebAndOtaRoutes();
   startAudioEngine();
-  playCue("boot");
+  g_boot_splash.start();
 }
 
 // ===== 显示器圆按钮五向体感摇杆状态机 + SW 按键并行控制 =====
@@ -480,6 +515,7 @@ void loopMultiApp() {
     }
   }
   updateWiFiConnection(now);
+  updateBatteryStatus(now);
   if (g_weather_save_pending) {
     g_weather_save_pending = false;
     saveWeatherPrefs();
@@ -749,9 +785,9 @@ void loopMultiApp() {
         if (!isActiveAppLua) playSceneActionCue(cur, "tilt");
       } else if (app_mode == 0 && nav_state == NAV_IN_SCENE && zoom_t >= 0.99f &&
                  cur && cur->id &&
-                 (isActiveAppLua || strcmp(cur->id, "todo") == 0) &&
+                 (isActiveAppLua || strcmp(cur->id, "todo") == 0 || strcmp(cur->id, "album") == 0) &&
                  stableDir == JOY_DIR_FWD) {
-        // 待办场景前倾完成当前待办；Lua 动态应用（含同名热覆盖 Lua，如 2048）前倾触发下滑交互
+        // 待办场景前倾完成当前待办；电子相册前倾切换下一张照片；Lua 动态应用（含同名热覆盖 Lua）前倾触发交互
         if (cur->onCommandFn) {
           cur->onCommandFn(cur->instance, "tilt_fwd", "");
           saveAppStateToNvs(active_app_idx);
@@ -796,7 +832,7 @@ void loopMultiApp() {
   //    - 均衡省电：35FPS (28.5ms) + 帧间 WAITI 休眠，比原版更省电
   //    - 超长续航：24FPS (41.6ms) + 限亮 35% + 静止息屏
   uint32_t targetFrameUs = 0u;
-  if (!usb_host_connected && nav_state != NAV_ZOOMING_IN && nav_state != NAV_ZOOMING_OUT) {
+  if (!usb_host_connected && !g_boot_splash.active && nav_state != NAV_ZOOMING_IN && nav_state != NAV_ZOOMING_OUT) {
     if (power_save_mode == 1) targetFrameUs = 28500u;
     else if (power_save_mode == 2) targetFrameUs = 41600u;
   }
@@ -808,6 +844,19 @@ void loopMultiApp() {
     current_fps = current_fps * 0.85f + (1.0f / fmaxf(0.005f, raw_dt)) * 0.15f;
     float sim_dt = fminf(raw_dt, 0.25f);
     uint32_t renderStartUs = micros();
+
+    if (g_boot_splash.active) {
+      if (digitalRead(PIN_USER_SW) == LOW && g_boot_splash.t > 0.55f) {
+        g_boot_splash.active = false;
+      } else {
+        const char* bcue = g_boot_splash.step(sim_dt, &canvas);
+        if (bcue) playCue(bcue);
+        g_boot_splash.render(canvas);
+        stat_render_ms = stat_render_ms * 0.85f + ((float)(micros() - renderStartUs) * 0.001f) * 0.15f;
+        lcdFlush();
+        return;
+      }
+    }
 
     if (imu_test_mode) {
       drawImuTestScreen(current_fps);
@@ -890,13 +939,23 @@ void loopMultiApp() {
           blitAppThumb(work_fb, app_thumbs[active_app_idx], tx, ty);
           usedThumbCache = true;
         } else {
-          float rem = sim_dt;
-          while (rem > 0.0005f) {
-            float step_dt = fminf(rem, 0.04f);
-            in.dt = step_dt;
+          bool isCurLua = false;
+#ifdef CYBER_ENABLE_LUA_STORE
+          isCurLua = (cur && cur->id && (strncmp(cur->id, "lua_", 4) == 0 || isBuiltinOverridden(active_app_idx)));
+#endif
+          if (isCurLua) {
+            in.dt = fminf(sim_dt, 0.10f);
             const char* soundCue = cur->stepFn(cur->instance, in);
             if (fullImuToScene && soundCue && *soundCue) playCue(soundCue);
-            rem -= step_dt;
+          } else {
+            float rem = fminf(sim_dt, 0.10f);
+            while (rem > 0.0005f) {
+              float step_dt = fminf(rem, 0.04f);
+              in.dt = step_dt;
+              const char* soundCue = cur->stepFn(cur->instance, in);
+              if (fullImuToScene && soundCue && *soundCue) playCue(soundCue);
+              rem -= step_dt;
+            }
           }
           in.dt = sim_dt;
           canvas.resetState();
@@ -939,6 +998,7 @@ void loopMultiApp() {
         hst.phaseSec = in.uptimeSec;
         hst.brightnessPct = lcd_brightness;
         hst.wifiEnabled = wifi_enabled;
+        hst.wifiConnected = (wifi_enabled && WiFi.status() == WL_CONNECTED);
         hst.powerMode = power_save_mode;
         hst.madctlIdx = lcd_madctl_idx;
         if (!usedThumbCache) {
@@ -948,6 +1008,9 @@ void loopMultiApp() {
         hst.muted = audio_muted;
         hst.dndEnabled = dnd_enabled;
         hst.volumePct = audio_volume;
+        hst.batteryValid = battery_valid;
+        hst.batteryCharging = battery_charging;
+        hst.batteryPct = battery_pct;
         hst.ipStr = ip_str.c_str();
         hst.slideOffsetX = home_slide_x;
         hst.thumbBlitted = usedThumbCache;

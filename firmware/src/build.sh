@@ -6,15 +6,15 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SKETCH_DIR="${SCRIPT_DIR}/cybobox_open"
 BUILD_PATH="/tmp/cybobox-open-build"
 EXPORT_PATH="/tmp/cybobox-open-out"
-OUT_BIN="${SCRIPT_DIR}/../cybobox-open-3in1-v1.0.0.bin"
+OUT_BIN="${SCRIPT_DIR}/../cybobox-open-3in1-v1.1.0.bin"
 FQBN="esp32:esp32:esp32s3:USBMode=hwcdc,CDCOnBoot=cdc,FlashSize=16M,PartitionScheme=app3M_fat9M_16MB,PSRAM=opi"
 
 mkdir -p "$BUILD_PATH" "$EXPORT_PATH"
 
 arduino-cli compile \
   --fqbn "$FQBN" \
-  --build-property "compiler.cpp.extra_flags=-mtext-section-literals" \
-  --build-property "compiler.c.extra_flags=-mtext-section-literals" \
+  --build-property "compiler.cpp.extra_flags=-O3 -mtext-section-literals" \
+  --build-property "compiler.c.extra_flags=-O3 -mtext-section-literals" \
   --build-property "upload.maximum_size=5242880" \
   --build-path "$BUILD_PATH" \
   --output-dir "$EXPORT_PATH" \

@@ -358,6 +358,24 @@ inline void loadEnabledAppsFromNvs() {
   if (enabled_app_count == 0 && g_app_count > 0) {
     int n = min(g_app_count, (int)max_enabled_apps);
     for (int i = 0; i < n; i++) enabled_apps[enabled_app_count++] = (uint8_t)i;
+  } else if (g_apps && g_app_count > 0) {
+    // 一次性升级迁移：旧版 NVS en_apps 未包含新增内置「圣诞树(xmas)」时自动挂载到主桌面
+    prefs.begin("disp", true);
+    bool migXmas = prefs.getBool("mig_xmas1", false);
+    prefs.end();
+    if (!migXmas) {
+      int xmasIdx = -1;
+      for (int i = 0; i < g_app_count; i++) {
+        if (g_apps[i].id && strcmp(g_apps[i].id, "xmas") == 0) { xmasIdx = i; break; }
+      }
+      if (xmasIdx >= 0 && !isAppEnabled(xmasIdx) && enabled_app_count < (int)max_enabled_apps) {
+        enabled_apps[enabled_app_count++] = (uint8_t)xmasIdx;
+        saveEnabledAppsToNvs();
+      }
+      prefs.begin("disp", false);
+      prefs.putBool("mig_xmas1", true);
+      prefs.end();
+    }
   }
 
   // 确保 active_app_idx 落在已启用列表内

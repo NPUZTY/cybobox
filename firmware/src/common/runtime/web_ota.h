@@ -684,7 +684,11 @@ void ecoUpdateWiFi(uint32_t now, HostAppDesc* cur) {
   if (!wifi_enabled) return;
   // 标准满血档 (power_save_mode == 0) 始终保持 Wi-Fi 局域网常在线，避免手机网页端 90 秒闲置断联！
   bool stayOnline = (power_save_mode == 0);
-  bool needWifi = stayOnline || ota_in_progress || imu_test_mode || (app_mode == 1) ||
+  bool luaNetBusy = false;
+#ifdef CYBER_ENABLE_LUA_STORE
+  luaNetBusy = g_luaHttpWorkerBusy;
+#endif
+  bool needWifi = stayOnline || luaNetBusy || ota_in_progress || imu_test_mode || (app_mode == 1) ||
                   (nav_state == NAV_SETTINGS_CAROUSEL) || (nav_state == NAV_SETTINGS_EDIT) ||
                   (cur && cur->id && strcmp(cur->id, "lyric") == 0);
   if (needWifi) {
@@ -1219,7 +1223,7 @@ inline int openAppByIdCommon(const String& rawId) {
   return idx;
 }
 
-static constexpr size_t SER_LUA_MAX_CODE = 96u * 1024u;
+static constexpr size_t SER_LUA_MAX_CODE = 160u * 1024u;
 struct SerialLuaStage {
   char id[28];
   char shortName[32];
@@ -1457,6 +1461,33 @@ inline void handleSerialCommandLine(const String& buf) {
     } else {
       Serial.println("@LUA_RES:{\"ok\":false,\"msg\":\"应用未安装\"}");
     }
+    Serial.flush();
+  } else if (buf.startsWith("LUA_CMD:")) {
+    String p = buf.substring(8);
+    int tab = p.indexOf('\t');
+    String cmd = (tab >= 0) ? p.substring(0, tab) : p;
+    String val = (tab >= 0) ? p.substring(tab + 1) : "";
+    cmd.trim();
+    HostAppDesc* cur = activeApp();
+    if (cur && cur->instance && cur->onCommandFn) {
+      cur->onCommandFn(cur->instance, cmd.c_str(), val.c_str());
+      Serial.printf("@LUA_RES:{\"ok\":true,\"cmd\":\"%s\"}\n", jsonEscWifi(cmd).c_str());
+    } else {
+      Serial.println("@LUA_RES:{\"ok\":false,\"msg\":\"active scene unavailable\"}");
+    }
+    Serial.flush();
+  } else if (buf == "BOOT_SPLASH") {
+    g_boot_splash.start();
+    Serial.println("@BOOT_SPLASH:OK");
+    Serial.flush();
+  } else if (buf == "SYS_INFO") {
+    HostAppDesc* cur = activeApp();
+    Serial.printf("@SYS_INFO:{\"ver\":\"%s\",\"appId\":\"%s\",\"appCount\":%d,\"fps\":%.1f,\"renderMs\":%.2f,\"freeDRAM\":%u,\"freePSRAM\":%u}\n",
+                  CYBER_APP_VERSION,
+                  (cur && cur->id) ? cur->id : CYBER_APP_ID,
+                  g_app_count, current_fps, stat_render_ms,
+                  (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) / 1024u),
+                  (unsigned)(ESP.getFreePsram() / 1024u));
     Serial.flush();
   } else if (buf.startsWith("SET_TIME:")) {
     long long sec = atoll(buf.substring(9).c_str());
@@ -1933,6 +1964,10 @@ inline void registerWebAndOtaRoutes() {
     String next = server.arg("next");
     float prog = server.arg("progress").toFloat();
     bool playing = (server.arg("playing") != "0");
+    updateGlobalLyricSnapshot(
+      title.c_str(), artist.c_str(), prev.c_str(),
+      line0.c_str(), line1.c_str(), next.c_str(), prog, playing
+    );
     for (int i = 0; i < g_app_count; i++) {
       if (g_apps[i].instance && g_apps[i].onLyricSyncFn) {
         g_apps[i].onLyricSyncFn(
@@ -2110,13 +2145,16 @@ inline void registerWebAndOtaRoutes() {
       server.send(404, "application/json; charset=utf-8", "{\"ok\":false,\"msg\":\"aquarium scene unavailable\"}");
       return;
     }
-    static char cfgBuf[2048];
-    size_t n = slot->getConfigJsonFn(slot->instance, cfgBuf, sizeof(cfgBuf));
+    char* cfgBuf = (char*)ps_malloc(2048);
+    if (!cfgBuf) cfgBuf = (char*)malloc(2048);
+    size_t n = cfgBuf ? slot->getConfigJsonFn(slot->instance, cfgBuf, 2048) : 0;
     if (n == 0) {
+      if (cfgBuf) free(cfgBuf);
       server.send(500, "application/json; charset=utf-8", "{\"ok\":false,\"msg\":\"config buffer error\"}");
       return;
     }
     server.send(200, "application/json; charset=utf-8", cfgBuf);
+    free(cfgBuf);
   });
 
   server.on("/api/aquarium/config", HTTP_POST, []() {
@@ -2149,9 +2187,11 @@ inline void registerWebAndOtaRoutes() {
     }
     saveAppStateToNvs(idx);
     playCue("click");
-    static char cfgBuf[2048];
-    size_t n = slot->getConfigJsonFn(slot->instance, cfgBuf, sizeof(cfgBuf));
-    server.send(200, "application/json; charset=utf-8", n > 0 ? cfgBuf : "{\"ok\":true}");
+    char* cfgBuf = (char*)ps_malloc(2048);
+    if (!cfgBuf) cfgBuf = (char*)malloc(2048);
+    size_t n = cfgBuf ? slot->getConfigJsonFn(slot->instance, cfgBuf, 2048) : 0;
+    server.send(200, "application/json; charset=utf-8", (cfgBuf && n > 0) ? cfgBuf : "{\"ok\":true}");
+    if (cfgBuf) free(cfgBuf);
   });
 
   server.on("/api/aquarium/reset-default", HTTP_POST, []() {
@@ -2173,9 +2213,69 @@ inline void registerWebAndOtaRoutes() {
     }
     saveAppStateToNvs(idx);
     playCue("click");
-    static char cfgBuf[2048];
-    size_t n = slot->getConfigJsonFn(slot->instance, cfgBuf, sizeof(cfgBuf));
-    server.send(200, "application/json; charset=utf-8", n > 0 ? cfgBuf : "{\"ok\":true}");
+    char* cfgBuf = (char*)ps_malloc(2048);
+    if (!cfgBuf) cfgBuf = (char*)malloc(2048);
+    size_t n = cfgBuf ? slot->getConfigJsonFn(slot->instance, cfgBuf, 2048) : 0;
+    server.send(200, "application/json; charset=utf-8", (cfgBuf && n > 0) ? cfgBuf : "{\"ok\":true}");
+    if (cfgBuf) free(cfgBuf);
+  });
+
+  // 通用应用配置总线 (/api/app/config)，同时支持原生 C++ 应用与任意实现 on_config_get/on_config_set 的 Lua 应用
+  server.on("/api/app/config", HTTP_GET, []() {
+#ifdef CYBER_BATTERY_ECO
+    ecoTouchWiFi();
+#endif
+    int idx = server.hasArg("id") ? findAppIdxByIdOrNum(server.arg("id")) : active_app_idx;
+    HostAppDesc* slot = (idx >= 0) ? ensureAppInstance(idx) : nullptr;
+    if (!slot || !slot->instance || !slot->getConfigJsonFn) {
+      server.send(404, "application/json; charset=utf-8", "{\"ok\":false,\"msg\":\"scene config unavailable\"}");
+      return;
+    }
+    char* cfgBuf = (char*)ps_malloc(2048);
+    if (!cfgBuf) cfgBuf = (char*)malloc(2048);
+    size_t n = cfgBuf ? slot->getConfigJsonFn(slot->instance, cfgBuf, 2048) : 0;
+    if (n == 0) {
+      if (cfgBuf) free(cfgBuf);
+      server.send(404, "application/json; charset=utf-8", "{\"ok\":false,\"msg\":\"no config exported\"}");
+      return;
+    }
+    server.send(200, "application/json; charset=utf-8", cfgBuf);
+    free(cfgBuf);
+  });
+
+  server.on("/api/app/config", HTTP_POST, []() {
+#ifdef CYBER_BATTERY_ECO
+    ecoTouchWiFi();
+#endif
+    int idx = server.hasArg("id") ? findAppIdxByIdOrNum(server.arg("id")) : active_app_idx;
+    HostAppDesc* slot = (idx >= 0) ? ensureAppInstance(idx) : nullptr;
+    if (!slot || !slot->instance || !slot->applyConfigFn) {
+      server.send(404, "application/json; charset=utf-8", "{\"ok\":false,\"msg\":\"scene config unavailable\"}");
+      return;
+    }
+    String action = server.hasArg("action") ? server.arg("action") : "set";
+    String payload = server.hasArg("payload") ? server.arg("payload") : server.arg("plain");
+    char errBuf[160] = {0};
+    bool ok = slot->applyConfigFn(slot->instance, action.c_str(), payload.c_str(), errBuf, sizeof(errBuf));
+    if (!ok) {
+      String out = "{\"ok\":false,\"msg\":\"" + jsonEscWifi(String(errBuf[0] ? errBuf : "applyConfig failed")) + "\"}";
+      server.send(400, "application/json; charset=utf-8", out);
+      return;
+    }
+    saveAppStateToNvs(idx);
+    playCue("click");
+    if (slot->getConfigJsonFn) {
+      char* cfgBuf = (char*)ps_malloc(2048);
+      if (!cfgBuf) cfgBuf = (char*)malloc(2048);
+      size_t n = cfgBuf ? slot->getConfigJsonFn(slot->instance, cfgBuf, 2048) : 0;
+      if (cfgBuf && n > 0) {
+        server.send(200, "application/json; charset=utf-8", cfgBuf);
+        free(cfgBuf);
+        return;
+      }
+      if (cfgBuf) free(cfgBuf);
+    }
+    server.send(200, "application/json; charset=utf-8", "{\"ok\":true}");
   });
 
   server.on("/update", HTTP_GET, []() {
@@ -2659,11 +2759,17 @@ inline void registerWebAndOtaRoutes() {
       server.send(404, "text/plain", "Not Found");
       return;
     }
-    // 生成极速无损 64x48 24-bit BMP 缩略图 (54 + 64*48*3 = 9270 B，零外部编码库，iOS/Android 原生秒开)
+    // 生成极速无损 64x48 24-bit BMP 缩略图 (54 + 64*48*3 = 9270 B，PSRAM 临时分配零内部 DRAM .bss 占用)
     static constexpr int TW = 64, TH = 48;
     static constexpr size_t BMP_BYTES = 54u + (size_t)(TW * TH * 3);
-    static uint8_t bmpBuf[BMP_BYTES];
-    static uint16_t row565[320];
+    uint8_t* bmpBuf = (uint8_t*)ps_malloc(BMP_BYTES + 320u * sizeof(uint16_t));
+    if (!bmpBuf) bmpBuf = (uint8_t*)malloc(BMP_BYTES + 320u * sizeof(uint16_t));
+    if (!bmpBuf) {
+      f.close();
+      server.send(500, "text/plain", "OOM");
+      return;
+    }
+    uint16_t* row565 = (uint16_t*)(bmpBuf + BMP_BYTES);
     memset(bmpBuf, 0, 54);
     bmpBuf[0] = 'B'; bmpBuf[1] = 'M';
     uint32_t fsz = (uint32_t)BMP_BYTES, off = 54u, dib = 40u, w32 = TW, h32 = TH, imgSz = TW * TH * 3;
@@ -2680,7 +2786,7 @@ inline void registerWebAndOtaRoutes() {
     for (int ty = 0; ty < TH; ty++) {
       int sy = (TH - 1 - ty) * 5 + 2; // BMP 自底向上存储
       f.seek((size_t)sy * 320u * 2u);
-      if (f.read((uint8_t*)row565, sizeof(row565)) != sizeof(row565)) memset(row565, 0, sizeof(row565));
+      if (f.read((uint8_t*)row565, 320u * sizeof(uint16_t)) != 320u * sizeof(uint16_t)) memset(row565, 0, 320u * sizeof(uint16_t));
       uint8_t* dst = bmpBuf + 54 + ty * (TW * 3);
       for (int tx = 0; tx < TW; tx++) {
         uint16_t px = row565[tx * 5 + 2];
@@ -2695,6 +2801,7 @@ inline void registerWebAndOtaRoutes() {
     f.close();
     server.sendHeader("Cache-Control", "public, max-age=86400");
     server.send_P(200, "image/bmp", (const char*)bmpBuf, BMP_BYTES);
+    free(bmpBuf);
   });
 
   server.on("/api/album/show", HTTP_POST, []() {

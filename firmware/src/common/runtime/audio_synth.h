@@ -804,7 +804,11 @@ void playCue(const char* cue) {
     pushSampleClip("fw_burst_strobe", 0.88f, 1.00f, SGRP_FW_BURST);
   } else if (strcmp(cue, "fw_burst_palm") == 0) {
     pushSampleClip("fw_burst_palm",   0.90f, 1.00f, SGRP_FW_BURST);
-  } else if (strcmp(cue, "firework") == 0 || strcmp(cue, "fw_burst") == 0 || strcmp(cue, "xmas_chime") == 0) {
+  } else if (strcmp(cue, "xmas_sleigh") == 0) {
+    pushSampleClip("cat_bell", 0.90f, 1.14f);
+  } else if (strcmp(cue, "xmas_chime") == 0) {
+    pushSampleClip("flora_glow", 0.88f, 1.10f);
+  } else if (strcmp(cue, "firework") == 0 || strcmp(cue, "fw_burst") == 0) {
     pushSampleClip("fw_burst_willow", 0.86f, 1.00f, SGRP_FW_BURST);
 
   // 11) 汽车风洞（空气动力学风洞层流声 / 运动机械换挡排气声）

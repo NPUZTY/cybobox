@@ -15,16 +15,27 @@
  */
 
 #ifdef CYBER_ENABLE_LUA_STORE
+#if __has_include("../../host/src/lua54/lua.hpp")
+#include "../../host/src/lua54/lua.hpp"
+#else
 #include "../../cybobox_open/src/lua54/lua.hpp"
+#endif
+#include "aqua_holo_accel.h"
 #include <HTTPClient.h>
 #include <WiFiClientSecure.h>
+#ifdef ARDUINO
+#include <esp_timer.h>
+#endif
 
 namespace HostRuntime {
 
-static constexpr int MAX_LUA_SLOTS = MAX_TOTAL_APPS;          // 13 路内置热覆盖 + 最多 11 款独立 Lua 应用 = 24 槽位
-static constexpr int MAX_STANDALONE_LUA_APPS = MAX_TOTAL_APPS - 13;
-static constexpr size_t LUA_VM_MAX_PSRAM_BYTES = 512u * 1024u;
-static constexpr int LUA_WATCHDOG_INSNS = 90000;
+static constexpr int MAX_LUA_SLOTS = MAX_TOTAL_APPS;          // 14 路内置热覆盖 + 最多 10 款独立 Lua 应用 = 24 槽位
+static constexpr int MAX_STANDALONE_LUA_APPS = MAX_TOTAL_APPS - 14;
+static constexpr size_t LUA_VM_MAX_PSRAM_BYTES = 1536u * 1024u; // 单应用 1.5MB OPI PSRAM 配额（零内部 DRAM 侵占，杜绝大图场景 GC 抖动）
+static constexpr size_t LUA_MAX_CODE_BYTES     = 160u * 1024u;  // 单 .lua 源码上限 160KB
+static constexpr int LUA_WATCHDOG_INSNS        = 360000;        // 默认每帧 36 万指令预算（支持复杂 3D 场景满帧运行）
+static constexpr int LUA_WATCHDOG_INSNS_MIN    = 50000;
+static constexpr int LUA_WATCHDOG_INSNS_MAX    = 800000;
 
 struct LuaAppMeta {
   bool used = false;
@@ -63,16 +74,22 @@ inline bool isBuiltinOverridden(int idx) {
   return g_app_storage[idx].createInPsram != g_builtin_backup[idx].createInPsram;
 }
 
-// ===== 异步非阻塞 HTTP + PSRAM 缓存底座 (供 Lua net.http_get 使用，绝不卡住 Core 1 渲染帧) =====
-static constexpr int LUA_HTTP_CACHE_SLOTS = 4;
-static constexpr size_t LUA_HTTP_MAX_BODY = 16384;
+// ===== 异步非阻塞 HTTP/HTTPS GET+POST + PSRAM 缓存底座 (供 Lua net.http_get / http_post 使用，绝不卡住 Core 1 渲染帧) =====
+static constexpr int LUA_HTTP_CACHE_SLOTS  = 6;
+static constexpr size_t LUA_HTTP_MAX_BODY  = 32768;
+static constexpr size_t LUA_HTTP_MAX_REQ   = 8192;
 
 struct LuaHttpCacheSlot {
+  char cacheKey[256];
   char url[224];
+  char contentType[48];
+  char* reqBody;
+  uint32_t reqBodyLen;
   char* body;
   uint32_t bodyLen;
   int status;
   uint32_t fetchedMs;
+  bool isPost;
   bool inFlight;
   bool ready;
 };
@@ -119,11 +136,36 @@ struct PsramHttpSink : public Stream {
 static void luaHttpWorkerTask(void* arg) {
   int slotIdx = (int)(intptr_t)arg;
   char urlCopy[224] = {0};
+  char ctCopy[48] = {0};
+  bool isPost = false;
+  char* reqCopy = nullptr;
+  uint32_t reqLen = 0;
+
   taskENTER_CRITICAL(&g_luaHttpMux);
   if (g_luaHttpSlots && slotIdx >= 0 && slotIdx < LUA_HTTP_CACHE_SLOTS) {
-    strncpy(urlCopy, g_luaHttpSlots[slotIdx].url, sizeof(urlCopy) - 1);
+    const LuaHttpCacheSlot& s = g_luaHttpSlots[slotIdx];
+    strncpy(urlCopy, s.url, sizeof(urlCopy) - 1);
+    strncpy(ctCopy, s.contentType, sizeof(ctCopy) - 1);
+    isPost = s.isPost;
+    reqLen = s.reqBodyLen;
   }
   taskEXIT_CRITICAL(&g_luaHttpMux);
+
+  if (isPost && reqLen > 0) {
+    reqCopy = (char*)ps_malloc(reqLen + 1);
+    if (reqCopy) {
+      taskENTER_CRITICAL(&g_luaHttpMux);
+      if (g_luaHttpSlots && slotIdx >= 0 && slotIdx < LUA_HTTP_CACHE_SLOTS && g_luaHttpSlots[slotIdx].reqBody) {
+        uint32_t cp = min(reqLen, g_luaHttpSlots[slotIdx].reqBodyLen);
+        memcpy(reqCopy, g_luaHttpSlots[slotIdx].reqBody, cp);
+        reqCopy[cp] = '\0';
+        reqLen = cp;
+      } else {
+        reqLen = 0;
+      }
+      taskEXIT_CRITICAL(&g_luaHttpMux);
+    }
+  }
 
   int status = -1;
   char* tmpBuf = (char*)ps_malloc(LUA_HTTP_MAX_BODY);
@@ -136,30 +178,31 @@ static void luaHttpWorkerTask(void* arg) {
     bool isHttps = (strncmp(urlCopy, "https://", 8) == 0);
     HTTPClient http;
     http.setConnectTimeout(3500);
-    http.setTimeout(4500);
+    http.setTimeout(5000);
     http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
-    http.addHeader("User-Agent", "CyberAquarium-Lua/2.8");
-    bool began = false;
+    http.addHeader("User-Agent", "CyberAquarium-Lua/2.9");
+    auto execReq = [&]() {
+      if (isPost) {
+        http.addHeader("Content-Type", ctCopy[0] ? ctCopy : "application/json; charset=utf-8");
+        status = http.POST((uint8_t*)(reqCopy ? reqCopy : ""), reqLen);
+      } else {
+        status = http.GET();
+      }
+      if (status > 0) http.writeToStream(&sink);
+    };
     if (isHttps) {
       WiFiClientSecure sc;
       sc.setInsecure();
-      began = http.begin(sc, urlCopy);
-      if (began) {
-        status = http.GET();
-        if (status > 0) http.writeToStream(&sink);
-      }
+      if (http.begin(sc, urlCopy)) execReq();
       http.end();
     } else {
       WiFiClient wc;
-      began = http.begin(wc, urlCopy);
-      if (began) {
-        status = http.GET();
-        if (status > 0) http.writeToStream(&sink);
-      }
+      if (http.begin(wc, urlCopy)) execReq();
       http.end();
     }
     outLen = (uint32_t)sink.len;
   }
+  if (reqCopy) free(reqCopy);
 
   char* oldBody = nullptr;
   taskENTER_CRITICAL(&g_luaHttpMux);
@@ -289,37 +332,68 @@ static void* psramLuaAlloc(void* ud, void* ptr, size_t osize, size_t nsize) {
 }
 
 static void luaWatchdogHook(lua_State* L, lua_Debug*) {
-  luaL_error(L, "frame budget exceeded (>90k ops, check infinite loop)");
+  luaL_error(L, "frame budget exceeded (check infinite loop or raise sys.budget)");
 }
 
 struct LuaKvEntry {
-  char key[24];
-  char val[96];
+  char key[32];
+  char val[256];
 };
 
 // ===== 动态 Lua 场景实例（本身及整个 Lua 5.4 VM 均驻留于 OPI PSRAM） =====
 struct LuaAppScene {
-  static constexpr int MAX_COLOR_POOL = 128;
-  static constexpr int MAX_KV_ENTRIES = 16;
+  static constexpr int MAX_COLOR_POOL   = 192;
+  static constexpr int MAX_KV_ENTRIES   = 64;
+  static constexpr int MAX_ALBUM_CACHE  = 48;
+  static constexpr size_t ALBUM_BYTES   = 320u * 240u * 2u;
 
   int metaSlot = 0;
   LuaAllocState allocState{};
   lua_State* L = nullptr;
+  int watchdogInsns = LUA_WATCHDOG_INSNS;
   bool loadedOk = false;
   bool hasOnTilt = false;
+  bool hasOnCommand = false;
+  bool hasOnLyricSync = false;
+  bool hasOnConfigGet = false;
+  bool hasOnConfigSet = false;
   bool kvDirty = false;
   bool yawBaseSet = false;
   float baseYawDeg = 0.0f;
-  char lastErr[160] = {0};
+  char lastErr[192] = {0};
   char pendingCueBuf[24] = {0};
   bool hasPendingCue = false;
   bool luaSfxTriggered = false;
+
+  // 按需懒分配的 PSRAM 电子相册帧缓存与有序文件名索引（未调 album 接口时 0 字节开销）
+  uint16_t* albumCacheBuf = nullptr;
+  char albumCacheName[36] = {0};
+  int albumContentX = 0;
+  int albumContentY = 0;
+  int albumContentW = LCD_W;
+  int albumContentH = LCD_H;
+  char (*albumFiles)[32] = nullptr;
+  int albumFileCount = 0;
+  bool albumListValid = false;
+
+  // 按需懒分配的 320x240 RGB565 静态背景缓存（与原生 C++ blitOrBakeStaticBg 同源，未调用 gfx.bgSave 时 0 字节开销）
+  uint16_t* bgCacheBuf = nullptr;
+  int bgCacheKey = -999999;
+  bool skipAutoClear = false;
+  HoloBioAccel::BioWorld* bioWorld = nullptr;
+  int inpTableRef = LUA_NOREF;
+#ifdef ARDUINO
+  esp_timer_handle_t wdTimer = nullptr;
+#endif
 
   // 当前渲染帧上下文（仅在 render() 期间有效）
   CyberCanvas::Canvas2D* curCtx = nullptr;
   Holo3D::Camera curCam{};
   Holo3D::DrawQueue drawQueue{};
+  HoloBioAccel::BioPose curBio{};
   char curCss[32] = "#00ebff";
+  int curFillGrad = -1;
+  int curStrokeGrad = -1;
   float curAlpha = 1.0f;
   float curLineW = 1.2f;
   char colorPool[MAX_COLOR_POOL][32];
@@ -327,6 +401,152 @@ struct LuaAppScene {
 
   LuaKvEntry kvEntries[MAX_KV_ENTRIES];
   int kvCount = 0;
+
+  void freeAlbumResources() {
+    if (albumCacheBuf) {
+      free(albumCacheBuf);
+      albumCacheBuf = nullptr;
+    }
+    if (albumFiles) {
+      free(albumFiles);
+      albumFiles = nullptr;
+    }
+    if (bgCacheBuf) {
+      free(bgCacheBuf);
+      bgCacheBuf = nullptr;
+    }
+    if (bioWorld) {
+      free(bioWorld);
+      bioWorld = nullptr;
+    }
+    bgCacheKey = -999999;
+    skipAutoClear = false;
+    albumCacheName[0] = '\0';
+    albumFileCount = 0;
+    albumListValid = false;
+  }
+
+  inline void armWatchdog() {
+    if (!L) return;
+#ifdef ARDUINO
+    // 零指令陷阱开销看门狗：正常帧 trap==0 不进入 luaG_traceexec，仅当死循环超时 >650ms 时由硬件定时器异步注入中断钩子！
+    lua_sethook(L, nullptr, 0, 0);
+    if (!wdTimer) {
+      esp_timer_create_args_t args{};
+      args.callback = [](void* arg) {
+        LuaAppScene* self = static_cast<LuaAppScene*>(arg);
+        if (self && self->L) {
+          lua_sethook(self->L, luaWatchdogHook, LUA_MASKCOUNT | LUA_MASKCALL | LUA_MASKRET, 1);
+        }
+      };
+      args.arg = this;
+      args.dispatch_method = ESP_TIMER_TASK;
+      args.name = "lua_wd";
+      esp_timer_create(&args, &wdTimer);
+    }
+    if (wdTimer) {
+      esp_timer_stop(wdTimer);
+      esp_timer_start_once(wdTimer, 2500000ULL);
+    }
+#else
+    lua_sethook(L, luaWatchdogHook, LUA_MASKCOUNT, watchdogInsns);
+#endif
+  }
+
+  inline void disarmWatchdog() {
+#ifdef ARDUINO
+    if (wdTimer) esp_timer_stop(wdTimer);
+    if (L) lua_sethook(L, nullptr, 0, 0);
+#endif
+  }
+
+  void ensureAlbumFileList(bool forceRescan = false) {
+    if (albumListValid && !forceRescan && albumFiles) return;
+    if (!albumFiles) {
+      albumFiles = (char (*)[32])ps_malloc((size_t)MAX_ALBUM_CACHE * 32u);
+      if (!albumFiles) albumFiles = (char (*)[32])malloc((size_t)MAX_ALBUM_CACHE * 32u);
+      if (!albumFiles) return;
+    }
+    albumFileCount = 0;
+    if (ffat_ready && FFat.exists("/album")) {
+      File dir = FFat.open("/album");
+      if (dir && dir.isDirectory()) {
+        File entry = dir.openNextFile();
+        while (entry && albumFileCount < MAX_ALBUM_CACHE) {
+          if (!entry.isDirectory() && entry.size() == ALBUM_BYTES) {
+            const char* raw = entry.name();
+            const char* base = strrchr(raw, '/');
+            base = base ? (base + 1) : raw;
+            size_t len = strlen(base);
+            if (len > 4 && len < 31 && strcmp(base + len - 4, ".rgb") == 0) {
+              strncpy(albumFiles[albumFileCount], base, 31);
+              albumFiles[albumFileCount][31] = '\0';
+              albumFileCount++;
+            }
+          }
+          entry.close();
+          entry = dir.openNextFile();
+        }
+        dir.close();
+      }
+    }
+    for (int i = 0; i < albumFileCount - 1; i++) {
+      for (int j = i + 1; j < albumFileCount; j++) {
+        if (strcmp(albumFiles[i], albumFiles[j]) > 0) {
+          char tmp[32];
+          memcpy(tmp, albumFiles[i], 32);
+          memcpy(albumFiles[i], albumFiles[j], 32);
+          memcpy(albumFiles[j], tmp, 32);
+        }
+      }
+    }
+    albumListValid = true;
+  }
+
+  bool loadAlbumPhotoByName(const char* baseName) {
+    if (!ffat_ready || !baseName || !*baseName || strchr(baseName, '/') || strstr(baseName, "..")) return false;
+    if (albumCacheBuf && strcmp(albumCacheName, baseName) == 0) return true;
+    char path[64];
+    snprintf(path, sizeof(path), "/album/%s", baseName);
+    File f = FFat.open(path, "r");
+    if (!f || f.size() != ALBUM_BYTES) {
+      if (f) f.close();
+      return false;
+    }
+    if (!albumCacheBuf) {
+      albumCacheBuf = (uint16_t*)ps_malloc(ALBUM_BYTES);
+      if (!albumCacheBuf) albumCacheBuf = (uint16_t*)malloc(ALBUM_BYTES);
+      if (!albumCacheBuf) { f.close(); return false; }
+    }
+    size_t rd = f.read((uint8_t*)albumCacheBuf, ALBUM_BYTES);
+    f.close();
+    if (rd != ALBUM_BYTES) {
+      albumCacheName[0] = '\0';
+      return false;
+    }
+    strncpy(albumCacheName, baseName, sizeof(albumCacheName) - 1);
+    albumCacheName[sizeof(albumCacheName) - 1] = '\0';
+    albumContentX = 0; albumContentY = 0; albumContentW = LCD_W; albumContentH = LCD_H;
+    int minX = LCD_W, minY = LCD_H, maxX = -1, maxY = -1;
+    for (int y = 0; y < LCD_H; y++) {
+      const uint16_t* row = albumCacheBuf + y * LCD_W;
+      for (int x = 0; x < LCD_W; x++) {
+        if (row[x] != 0) {
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+        }
+      }
+    }
+    if (maxX >= minX && maxY >= minY && (maxX - minX + 1) >= 12 && (maxY - minY + 1) >= 12) {
+      albumContentX = minX;
+      albumContentY = minY;
+      albumContentW = maxX - minX + 1;
+      albumContentH = maxY - minY + 1;
+    }
+    return true;
+  }
 
   const char* internColor(const char* css) {
     if (!css || !*css) return "#00ebff";
@@ -394,23 +614,176 @@ struct LuaAppScene {
     kvDirty = false;
   }
 
-  // ===== 2D 图形绑定 (gfx.*) =====
+  // ===== 满血无损 2D 矢量/渐变/裁剪/曲线/位图图形绑定 (gfx.*) =====
+  static CyberCanvas::PaintStyle resolvePaint(lua_State* s, int idx, CyberCanvas::Canvas2D& c,
+                                              int fallbackGrad, const char* fallbackCss) {
+    if (!lua_isnoneornil(s, idx)) {
+      if (lua_isinteger(s, idx)) {
+        int gid = (int)lua_tointeger(s, idx);
+        if (gid >= 0 && gid < CyberCanvas::Canvas2D::MAX_GRADS) {
+          return CyberCanvas::GradHandle{ &c.grads[gid], gid };
+        }
+      } else if (lua_type(s, idx) == LUA_TSTRING) {
+        return CyberCanvas::PaintStyle(lua_tostring(s, idx));
+      }
+    }
+    if (fallbackGrad >= 0 && fallbackGrad < CyberCanvas::Canvas2D::MAX_GRADS) {
+      return CyberCanvas::GradHandle{ &c.grads[fallbackGrad], fallbackGrad };
+    }
+    return CyberCanvas::PaintStyle(fallbackCss ? fallbackCss : "#00ebff");
+  }
+
+  static void parseGradStopsTable(lua_State* s, int idx, CyberCanvas::GradHandle& gh) {
+    if (!lua_istable(s, idx)) return;
+    int len = (int)luaL_len(s, idx);
+    if (len <= 0) return;
+    lua_rawgeti(s, idx, 1);
+    bool nested = lua_istable(s, -1);
+    lua_pop(s, 1);
+    if (nested) {
+      for (int i = 1; i <= len && i <= 8; i++) {
+        lua_rawgeti(s, idx, i);
+        if (lua_istable(s, -1)) {
+          lua_rawgeti(s, -1, 1);
+          lua_rawgeti(s, -2, 2);
+          float off = constrain((float)lua_tonumber(s, -2), 0.0f, 1.0f);
+          const char* css = lua_tostring(s, -1);
+          if (css) gh.addColorStop(off, css);
+          lua_pop(s, 2);
+        }
+        lua_pop(s, 1);
+      }
+    } else {
+      for (int i = 1; i + 1 <= len && i <= 16; i += 2) {
+        lua_rawgeti(s, idx, i);
+        lua_rawgeti(s, idx, i + 1);
+        float off = constrain((float)lua_tonumber(s, -2), 0.0f, 1.0f);
+        const char* css = lua_tostring(s, -1);
+        if (css) gh.addColorStop(off, css);
+        lua_pop(s, 2);
+      }
+    }
+  }
+
+  static bool parseVec2Table(lua_State* s, int idx, std::vector<float>& xyOut, int maxPts = 256) {
+    xyOut.clear();
+    if (!lua_istable(s, idx)) return false;
+    int len = (int)luaL_len(s, idx);
+    if (len <= 0) return false;
+    lua_rawgeti(s, idx, 1);
+    bool nested = lua_istable(s, -1);
+    lua_pop(s, 1);
+    if (nested) {
+      int cnt = min(len, maxPts);
+      xyOut.reserve((size_t)cnt * 2u);
+      for (int i = 1; i <= cnt; i++) {
+        lua_rawgeti(s, idx, i);
+        if (lua_istable(s, -1)) {
+          lua_rawgeti(s, -1, 1);
+          lua_rawgeti(s, -2, 2);
+          xyOut.push_back((float)lua_tonumber(s, -2));
+          xyOut.push_back((float)lua_tonumber(s, -1));
+          lua_pop(s, 2);
+        }
+        lua_pop(s, 1);
+      }
+    } else {
+      int cnt = min(len / 2, maxPts);
+      xyOut.reserve((size_t)cnt * 2u);
+      for (int i = 0; i < cnt; i++) {
+        lua_rawgeti(s, idx, i * 2 + 1);
+        lua_rawgeti(s, idx, i * 2 + 2);
+        xyOut.push_back((float)lua_tonumber(s, -2));
+        xyOut.push_back((float)lua_tonumber(s, -1));
+        lua_pop(s, 2);
+      }
+    }
+    return xyOut.size() >= 4;
+  }
+
+  static void traceBSpline2D(CyberCanvas::Canvas2D& ctx, const float* xy, int nPts, bool closed) {
+    if (!xy || nPts <= 0) return;
+    if (nPts == 1) { ctx.moveTo(xy[0], xy[1]); return; }
+    if (closed) {
+      ctx.moveTo((xy[(nPts - 1) * 2] + xy[0]) * 0.5f, (xy[(nPts - 1) * 2 + 1] + xy[1]) * 0.5f);
+      for (int i = 0; i < nPts; i++) {
+        int j = (i + 1) % nPts;
+        float ax = xy[i * 2], ay = xy[i * 2 + 1];
+        float bx = xy[j * 2], by = xy[j * 2 + 1];
+        ctx.quadraticCurveTo(ax, ay, (ax + bx) * 0.5f, (ay + by) * 0.5f);
+      }
+      ctx.closePath();
+    } else {
+      ctx.moveTo(xy[0], xy[1]);
+      for (int i = 1; i < nPts - 1; i++) {
+        float ax = xy[i * 2], ay = xy[i * 2 + 1];
+        float bx = xy[(i + 1) * 2], by = xy[(i + 1) * 2 + 1];
+        ctx.quadraticCurveTo(ax, ay, (ax + bx) * 0.5f, (ay + by) * 0.5f);
+      }
+      ctx.lineTo(xy[(nPts - 1) * 2], xy[(nPts - 1) * 2 + 1]);
+    }
+  }
+
   static int l_gfx_clear(lua_State* s) {
     LuaAppScene* sc = fromLua(s);
     if (sc && sc->curCtx) {
-      if (sc->curCtx->fb) memset(sc->curCtx->fb, 0, LCD_W * LCD_H * sizeof(uint16_t));
-      else { sc->curCtx->fillStyle = "#000000"; sc->curCtx->fillRect(0, 0, LCD_W, LCD_H); }
+      if (lua_isnoneornil(s, 1) && sc->curCtx->clipBits == 0) {
+        if (sc->curCtx->fb) memset(sc->curCtx->fb, 0, LCD_W * LCD_H * sizeof(uint16_t));
+        else { sc->curCtx->fillStyle = "#000000"; sc->curCtx->fillRect(0, 0, LCD_W, LCD_H); }
+      } else {
+        const char* bg = luaL_optstring(s, 1, "#000000");
+        sc->curCtx->fillStyle = bg;
+        sc->curCtx->fillRect(0, 0, LCD_W, LCD_H);
+      }
     }
     return 0;
   }
   static int l_gfx_color(lua_State* s) {
     LuaAppScene* sc = fromLua(s);
-    const char* c = luaL_optstring(s, 1, "#00ebff");
-    if (sc) {
+    if (!sc) return 0;
+    if (lua_isinteger(s, 1)) {
+      int gid = (int)lua_tointeger(s, 1);
+      sc->curFillGrad = gid;
+      sc->curStrokeGrad = gid;
+    } else {
+      const char* c = luaL_optstring(s, 1, "#00ebff");
       strncpy(sc->curCss, c, sizeof(sc->curCss) - 1);
       sc->curCss[sizeof(sc->curCss) - 1] = '\0';
-      if (lua_gettop(s) >= 2) sc->curAlpha = constrain((float)luaL_optnumber(s, 2, 1.0), 0.0f, 1.0f);
+      sc->curFillGrad = -1;
+      sc->curStrokeGrad = -1;
     }
+    if (lua_gettop(s) >= 2) sc->curAlpha = constrain((float)luaL_optnumber(s, 2, 1.0), 0.0f, 1.0f);
+    return 0;
+  }
+  static int l_gfx_fillStyle(lua_State* s) {
+    LuaAppScene* sc = fromLua(s);
+    if (!sc) return 0;
+    if (lua_isinteger(s, 1)) {
+      sc->curFillGrad = (int)lua_tointeger(s, 1);
+    } else {
+      const char* c = luaL_optstring(s, 1, "#00ebff");
+      strncpy(sc->curCss, c, sizeof(sc->curCss) - 1);
+      sc->curCss[sizeof(sc->curCss) - 1] = '\0';
+      sc->curFillGrad = -1;
+    }
+    if (sc->curCtx) sc->curCtx->fillStyle = resolvePaint(s, 1, *sc->curCtx, sc->curFillGrad, sc->curCss);
+    if (lua_gettop(s) >= 2) sc->curAlpha = constrain((float)luaL_optnumber(s, 2, sc->curAlpha), 0.0f, 1.0f);
+    return 0;
+  }
+  static int l_gfx_strokeStyle(lua_State* s) {
+    LuaAppScene* sc = fromLua(s);
+    if (!sc) return 0;
+    if (lua_isinteger(s, 1)) {
+      sc->curStrokeGrad = (int)lua_tointeger(s, 1);
+    } else {
+      const char* c = luaL_optstring(s, 1, "#00ebff");
+      strncpy(sc->curCss, c, sizeof(sc->curCss) - 1);
+      sc->curCss[sizeof(sc->curCss) - 1] = '\0';
+      sc->curStrokeGrad = -1;
+    }
+    if (sc->curCtx) sc->curCtx->strokeStyle = resolvePaint(s, 1, *sc->curCtx, sc->curStrokeGrad, sc->curCss);
+    if (lua_gettop(s) >= 2 && !lua_isnil(s, 2)) sc->curLineW = constrain((float)lua_tonumber(s, 2), 0.3f, 16.0f);
+    if (lua_gettop(s) >= 3 && !lua_isnil(s, 3)) sc->curAlpha = constrain((float)lua_tonumber(s, 3), 0.0f, 1.0f);
     return 0;
   }
   static int l_gfx_alpha(lua_State* s) {
@@ -420,7 +793,289 @@ struct LuaAppScene {
   }
   static int l_gfx_lineWidth(lua_State* s) {
     LuaAppScene* sc = fromLua(s);
-    if (sc) sc->curLineW = constrain((float)luaL_optnumber(s, 1, 1.0), 0.3f, 12.0f);
+    if (sc) sc->curLineW = constrain((float)luaL_optnumber(s, 1, 1.0), 0.3f, 16.0f);
+    return 0;
+  }
+  static int l_gfx_save(lua_State* s) {
+    LuaAppScene* sc = fromLua(s);
+    if (sc && sc->curCtx) sc->curCtx->save();
+    return 0;
+  }
+  static int l_gfx_restore(lua_State* s) {
+    LuaAppScene* sc = fromLua(s);
+    if (sc && sc->curCtx) sc->curCtx->restore();
+    return 0;
+  }
+  static int l_gfx_translate(lua_State* s) {
+    LuaAppScene* sc = fromLua(s);
+    if (sc && sc->curCtx) sc->curCtx->translate((float)luaL_checknumber(s, 1), (float)luaL_checknumber(s, 2));
+    return 0;
+  }
+  static int l_gfx_scale(lua_State* s) {
+    LuaAppScene* sc = fromLua(s);
+    if (sc && sc->curCtx) {
+      float sx = (float)luaL_checknumber(s, 1);
+      float sy = (float)luaL_optnumber(s, 2, sx);
+      sc->curCtx->scale(sx, sy);
+    }
+    return 0;
+  }
+  static int l_gfx_rotate(lua_State* s) {
+    LuaAppScene* sc = fromLua(s);
+    if (sc && sc->curCtx) sc->curCtx->rotate((float)luaL_checknumber(s, 1));
+    return 0;
+  }
+  static int l_gfx_transform(lua_State* s) {
+    LuaAppScene* sc = fromLua(s);
+    if (sc && sc->curCtx) {
+      sc->curCtx->transform(
+        (float)luaL_checknumber(s, 1), (float)luaL_checknumber(s, 2),
+        (float)luaL_checknumber(s, 3), (float)luaL_checknumber(s, 4),
+        (float)luaL_checknumber(s, 5), (float)luaL_checknumber(s, 6)
+      );
+    }
+    return 0;
+  }
+  static int l_gfx_resetTransform(lua_State* s) {
+    LuaAppScene* sc = fromLua(s);
+    if (sc && sc->curCtx) sc->curCtx->ctm = CyberCanvas::Mat2D{};
+    return 0;
+  }
+  static int l_gfx_blend(lua_State* s) {
+    LuaAppScene* sc = fromLua(s);
+    if (sc && sc->curCtx) {
+      const char* op = luaL_optstring(s, 1, "source-over");
+      if (strcmp(op, "add") == 0) sc->curCtx->setCompositeOperation("lighter");
+      else sc->curCtx->setCompositeOperation(op);
+    }
+    return 0;
+  }
+  static int l_gfx_shadow(lua_State* s) {
+    LuaAppScene* sc = fromLua(s);
+    if (!sc || !sc->curCtx) return 0;
+    if (lua_isnoneornil(s, 1)) {
+      sc->curCtx->shadowBlur = 0.0f;
+      sc->curCtx->shadowColor = CyberCanvas::Color(0, 0, 0, 0);
+    } else {
+      const char* css = luaL_optstring(s, 1, "#00ebff");
+      float blur = constrain((float)luaL_optnumber(s, 2, 4.0), 0.0f, 32.0f);
+      sc->curCtx->shadowColor = CyberCanvas::Color::fromCss(css);
+      sc->curCtx->shadowBlur = blur;
+    }
+    return 0;
+  }
+  static int l_gfx_dash(lua_State* s) {
+    LuaAppScene* sc = fromLua(s);
+    if (!sc || !sc->curCtx) return 0;
+    float on = fmaxf(0.0f, (float)luaL_optnumber(s, 1, 0.0));
+    float off = fmaxf(0.0f, (float)luaL_optnumber(s, 2, on));
+    sc->curCtx->setLineDash(on, off);
+    return 0;
+  }
+  static int l_gfx_linearGrad(lua_State* s) {
+    LuaAppScene* sc = fromLua(s);
+    if (!sc || !sc->curCtx) { lua_pushinteger(s, -1); return 1; }
+    CyberCanvas::GradHandle gh = sc->curCtx->createLinearGradient(
+      (float)luaL_checknumber(s, 1), (float)luaL_checknumber(s, 2),
+      (float)luaL_checknumber(s, 3), (float)luaL_checknumber(s, 4)
+    );
+    if (lua_istable(s, 5)) parseGradStopsTable(s, 5, gh);
+    lua_pushinteger(s, gh.index);
+    return 1;
+  }
+  static int l_gfx_radialGrad(lua_State* s) {
+    LuaAppScene* sc = fromLua(s);
+    if (!sc || !sc->curCtx) { lua_pushinteger(s, -1); return 1; }
+    CyberCanvas::GradHandle gh = sc->curCtx->createRadialGradient(
+      (float)luaL_checknumber(s, 1), (float)luaL_checknumber(s, 2), (float)luaL_checknumber(s, 3),
+      (float)luaL_checknumber(s, 4), (float)luaL_checknumber(s, 5), (float)luaL_checknumber(s, 6)
+    );
+    if (lua_istable(s, 7)) parseGradStopsTable(s, 7, gh);
+    lua_pushinteger(s, gh.index);
+    return 1;
+  }
+  static int l_gfx_gradStop(lua_State* s) {
+    LuaAppScene* sc = fromLua(s);
+    if (!sc || !sc->curCtx) return 0;
+    int gid = (int)luaL_checkinteger(s, 1);
+    float off = constrain((float)luaL_checknumber(s, 2), 0.0f, 1.0f);
+    const char* css = luaL_checkstring(s, 3);
+    if (gid >= 0 && gid < CyberCanvas::Canvas2D::MAX_GRADS) {
+      sc->curCtx->grads[gid].addStop(off, CyberCanvas::Color::fromCss(css));
+    }
+    return 0;
+  }
+  static int l_gfx_beginPath(lua_State* s) {
+    LuaAppScene* sc = fromLua(s);
+    if (sc && sc->curCtx) sc->curCtx->beginPath();
+    return 0;
+  }
+  static int l_gfx_moveTo(lua_State* s) {
+    LuaAppScene* sc = fromLua(s);
+    if (sc && sc->curCtx) sc->curCtx->moveTo((float)luaL_checknumber(s, 1), (float)luaL_checknumber(s, 2));
+    return 0;
+  }
+  static int l_gfx_lineTo(lua_State* s) {
+    LuaAppScene* sc = fromLua(s);
+    if (sc && sc->curCtx) sc->curCtx->lineTo((float)luaL_checknumber(s, 1), (float)luaL_checknumber(s, 2));
+    return 0;
+  }
+  static int l_gfx_quadTo(lua_State* s) {
+    LuaAppScene* sc = fromLua(s);
+    if (sc && sc->curCtx) {
+      sc->curCtx->quadraticCurveTo(
+        (float)luaL_checknumber(s, 1), (float)luaL_checknumber(s, 2),
+        (float)luaL_checknumber(s, 3), (float)luaL_checknumber(s, 4)
+      );
+    }
+    return 0;
+  }
+  static int l_gfx_bezierTo(lua_State* s) {
+    LuaAppScene* sc = fromLua(s);
+    if (sc && sc->curCtx) {
+      sc->curCtx->bezierCurveTo(
+        (float)luaL_checknumber(s, 1), (float)luaL_checknumber(s, 2),
+        (float)luaL_checknumber(s, 3), (float)luaL_checknumber(s, 4),
+        (float)luaL_checknumber(s, 5), (float)luaL_checknumber(s, 6)
+      );
+    }
+    return 0;
+  }
+  static int l_gfx_arcTo(lua_State* s) {
+    LuaAppScene* sc = fromLua(s);
+    if (sc && sc->curCtx) {
+      sc->curCtx->arcTo(
+        (float)luaL_checknumber(s, 1), (float)luaL_checknumber(s, 2),
+        (float)luaL_checknumber(s, 3), (float)luaL_checknumber(s, 4),
+        fmaxf(0.1f, (float)luaL_checknumber(s, 5))
+      );
+    }
+    return 0;
+  }
+  static int l_gfx_arcPath(lua_State* s) {
+    LuaAppScene* sc = fromLua(s);
+    if (sc && sc->curCtx) {
+      sc->curCtx->arc(
+        (float)luaL_checknumber(s, 1), (float)luaL_checknumber(s, 2),
+        fmaxf(0.2f, (float)luaL_checknumber(s, 3)),
+        (float)luaL_checknumber(s, 4), (float)luaL_checknumber(s, 5),
+        lua_toboolean(s, 6) != 0
+      );
+    }
+    return 0;
+  }
+  static int l_gfx_ellipsePath(lua_State* s) {
+    LuaAppScene* sc = fromLua(s);
+    if (sc && sc->curCtx) {
+      sc->curCtx->ellipse(
+        (float)luaL_checknumber(s, 1), (float)luaL_checknumber(s, 2),
+        fmaxf(0.2f, (float)luaL_checknumber(s, 3)), fmaxf(0.2f, (float)luaL_checknumber(s, 4)),
+        (float)luaL_optnumber(s, 5, 0.0),
+        (float)luaL_optnumber(s, 6, 0.0), (float)luaL_optnumber(s, 7, CyberCanvas::TAU),
+        lua_toboolean(s, 8) != 0
+      );
+    }
+    return 0;
+  }
+  static int l_gfx_rectPath(lua_State* s) {
+    LuaAppScene* sc = fromLua(s);
+    if (!sc || !sc->curCtx) return 0;
+    float x = (float)luaL_checknumber(s, 1), y = (float)luaL_checknumber(s, 2);
+    float w = (float)luaL_checknumber(s, 3), h = (float)luaL_checknumber(s, 4);
+    if (!lua_isnoneornil(s, 5)) sc->curCtx->roundRect(x, y, w, h, (float)lua_tonumber(s, 5));
+    else sc->curCtx->rect(x, y, w, h);
+    return 0;
+  }
+  static int l_gfx_bsplinePath(lua_State* s) {
+    LuaAppScene* sc = fromLua(s);
+    if (!sc || !sc->curCtx) return 0;
+    std::vector<float> xy;
+    if (!parseVec2Table(s, 1, xy, 256)) return 0;
+    bool closed = lua_toboolean(s, 2) != 0;
+    traceBSpline2D(*sc->curCtx, xy.data(), (int)(xy.size() / 2), closed);
+    return 0;
+  }
+  static int l_gfx_closePath(lua_State* s) {
+    LuaAppScene* sc = fromLua(s);
+    if (sc && sc->curCtx) sc->curCtx->closePath();
+    return 0;
+  }
+  static int l_gfx_fill(lua_State* s) {
+    LuaAppScene* sc = fromLua(s);
+    if (!sc || !sc->curCtx) return 0;
+    auto& c = *sc->curCtx;
+    float prevA = c.globalAlpha;
+    c.fillStyle = resolvePaint(s, 1, c, sc->curFillGrad, sc->curCss);
+    c.globalAlpha = constrain((float)luaL_optnumber(s, 2, sc->curAlpha), 0.0f, 1.0f);
+    c.fill();
+    c.globalAlpha = prevA;
+    return 0;
+  }
+  static int l_gfx_stroke(lua_State* s) {
+    LuaAppScene* sc = fromLua(s);
+    if (!sc || !sc->curCtx) return 0;
+    auto& c = *sc->curCtx;
+    float prevA = c.globalAlpha;
+    c.strokeStyle = resolvePaint(s, 1, c, sc->curStrokeGrad, sc->curCss);
+    c.lineWidth = (float)luaL_optnumber(s, 2, sc->curLineW);
+    c.globalAlpha = constrain((float)luaL_optnumber(s, 3, sc->curAlpha), 0.0f, 1.0f);
+    c.stroke();
+    c.globalAlpha = prevA;
+    return 0;
+  }
+  static int l_gfx_glowStroke(lua_State* s) {
+    // gfx.glowStroke([css_or_gid, lw, alpha, glowSpread, glowFactor])
+    LuaAppScene* sc = fromLua(s);
+    if (!sc || !sc->curCtx) return 0;
+    auto& c = *sc->curCtx;
+    CyberCanvas::PaintStyle ps = resolvePaint(s, 1, c, sc->curStrokeGrad, sc->curCss);
+    float lw = (float)luaL_optnumber(s, 2, sc->curLineW);
+    float al = constrain((float)luaL_optnumber(s, 3, sc->curAlpha), 0.0f, 1.0f);
+    float spread = (float)luaL_optnumber(s, 4, 2.1);
+    float factor = (float)luaL_optnumber(s, 5, 0.16);
+    c.strokeDualGlow(ps, lw, al, spread, factor);
+    return 0;
+  }
+  static int l_gfx_bspline(lua_State* s) {
+    // gfx.bspline(pts2dTable [, closed, fillBool, css_or_gid, lw, alpha])
+    LuaAppScene* sc = fromLua(s);
+    if (!sc || !sc->curCtx) return 0;
+    std::vector<float> xy;
+    if (!parseVec2Table(s, 1, xy, 256)) return 0;
+    bool closed = lua_toboolean(s, 2) != 0;
+    bool doFill = lua_isnoneornil(s, 3) ? false : (lua_toboolean(s, 3) != 0);
+    auto& c = *sc->curCtx;
+    CyberCanvas::PaintStyle ps = resolvePaint(s, 4, c, doFill ? sc->curFillGrad : sc->curStrokeGrad, sc->curCss);
+    float lw = (float)luaL_optnumber(s, 5, sc->curLineW);
+    float al = constrain((float)luaL_optnumber(s, 6, sc->curAlpha), 0.0f, 1.0f);
+    float prevA = c.globalAlpha;
+    c.beginPath();
+    traceBSpline2D(c, xy.data(), (int)(xy.size() / 2), closed);
+    c.globalAlpha = al;
+    if (doFill) { c.fillStyle = ps; c.fill(); }
+    else { c.strokeStyle = ps; c.lineWidth = lw; c.stroke(); }
+    c.globalAlpha = prevA;
+    return 0;
+  }
+  static int l_gfx_clip(lua_State* s) {
+    LuaAppScene* sc = fromLua(s);
+    if (sc && sc->curCtx) sc->curCtx->clip();
+    return 0;
+  }
+  static int l_gfx_clipRect(lua_State* s) {
+    LuaAppScene* sc = fromLua(s);
+    if (!sc || !sc->curCtx) return 0;
+    auto& c = *sc->curCtx;
+    c.beginPath();
+    if (!lua_isnoneornil(s, 5)) {
+      c.roundRect((float)luaL_checknumber(s, 1), (float)luaL_checknumber(s, 2),
+                  (float)luaL_checknumber(s, 3), (float)luaL_checknumber(s, 4),
+                  (float)lua_tonumber(s, 5));
+    } else {
+      c.rect((float)luaL_checknumber(s, 1), (float)luaL_checknumber(s, 2),
+             (float)luaL_checknumber(s, 3), (float)luaL_checknumber(s, 4));
+    }
+    c.clip();
     return 0;
   }
   static int l_gfx_line(lua_State* s) {
@@ -430,12 +1085,13 @@ struct LuaAppScene {
     float y1 = (float)luaL_checknumber(s, 2);
     float x2 = (float)luaL_checknumber(s, 3);
     float y2 = (float)luaL_checknumber(s, 4);
-    const char* css = luaL_optstring(s, 5, sc->curCss);
+    auto& c = *sc->curCtx;
+    CyberCanvas::PaintStyle ps = resolvePaint(s, 5, c, sc->curStrokeGrad, sc->curCss);
     float lw = (float)luaL_optnumber(s, 6, sc->curLineW);
     float al = constrain((float)luaL_optnumber(s, 7, sc->curAlpha), 0.0f, 1.0f);
-    auto& c = *sc->curCtx;
+    float prevA = c.globalAlpha;
     c.beginPath(); c.moveTo(x1, y1); c.lineTo(x2, y2);
-    c.strokeStyle = css; c.lineWidth = lw; c.globalAlpha = al; c.stroke(); c.globalAlpha = 1.0f;
+    c.strokeStyle = ps; c.lineWidth = lw; c.globalAlpha = al; c.stroke(); c.globalAlpha = prevA;
     return 0;
   }
   static int l_gfx_rect(lua_State* s) {
@@ -443,14 +1099,15 @@ struct LuaAppScene {
     if (!sc || !sc->curCtx) return 0;
     float x = (float)luaL_checknumber(s, 1), y = (float)luaL_checknumber(s, 2);
     float w = (float)luaL_checknumber(s, 3), h = (float)luaL_checknumber(s, 4);
-    bool fill = lua_isnoneornil(s, 5) ? true : lua_toboolean(s, 5);
-    const char* css = luaL_optstring(s, 6, sc->curCss);
-    float al = constrain((float)luaL_optnumber(s, 7, sc->curAlpha), 0.0f, 1.0f);
+    bool fill = lua_isnoneornil(s, 5) ? true : (lua_toboolean(s, 5) != 0);
     auto& c = *sc->curCtx;
+    CyberCanvas::PaintStyle ps = resolvePaint(s, 6, c, fill ? sc->curFillGrad : sc->curStrokeGrad, sc->curCss);
+    float al = constrain((float)luaL_optnumber(s, 7, sc->curAlpha), 0.0f, 1.0f);
+    float prevA = c.globalAlpha;
     c.globalAlpha = al;
-    if (fill) { c.fillStyle = css; c.fillRect(x, y, w, h); }
-    else { c.strokeStyle = css; c.lineWidth = sc->curLineW; c.strokeRect(x, y, w, h); }
-    c.globalAlpha = 1.0f;
+    if (fill) { c.fillStyle = ps; c.fillRect(x, y, w, h); }
+    else { c.strokeStyle = ps; c.lineWidth = sc->curLineW; c.strokeRect(x, y, w, h); }
+    c.globalAlpha = prevA;
     return 0;
   }
   static int l_gfx_roundRect(lua_State* s) {
@@ -459,15 +1116,16 @@ struct LuaAppScene {
     float x = (float)luaL_checknumber(s, 1), y = (float)luaL_checknumber(s, 2);
     float w = (float)luaL_checknumber(s, 3), h = (float)luaL_checknumber(s, 4);
     float r = (float)luaL_optnumber(s, 5, 6.0);
-    bool fill = lua_isnoneornil(s, 6) ? true : lua_toboolean(s, 6);
-    const char* css = luaL_optstring(s, 7, sc->curCss);
-    float al = constrain((float)luaL_optnumber(s, 8, sc->curAlpha), 0.0f, 1.0f);
+    bool fill = lua_isnoneornil(s, 6) ? true : (lua_toboolean(s, 6) != 0);
     auto& c = *sc->curCtx;
+    CyberCanvas::PaintStyle ps = resolvePaint(s, 7, c, fill ? sc->curFillGrad : sc->curStrokeGrad, sc->curCss);
+    float al = constrain((float)luaL_optnumber(s, 8, sc->curAlpha), 0.0f, 1.0f);
+    float prevA = c.globalAlpha;
     c.beginPath(); c.roundRect(x, y, w, h, r);
     c.globalAlpha = al;
-    if (fill) { c.fillStyle = css; c.fill(); }
-    else { c.strokeStyle = css; c.lineWidth = sc->curLineW; c.stroke(); }
-    c.globalAlpha = 1.0f;
+    if (fill) { c.fillStyle = ps; c.fill(); }
+    else { c.strokeStyle = ps; c.lineWidth = sc->curLineW; c.stroke(); }
+    c.globalAlpha = prevA;
     return 0;
   }
   static int l_gfx_circle(lua_State* s) {
@@ -475,16 +1133,17 @@ struct LuaAppScene {
     if (!sc || !sc->curCtx) return 0;
     float x = (float)luaL_checknumber(s, 1), y = (float)luaL_checknumber(s, 2);
     float r = fmaxf(0.4f, (float)luaL_checknumber(s, 3));
-    bool fill = lua_isnoneornil(s, 4) ? true : lua_toboolean(s, 4);
-    const char* css = luaL_optstring(s, 5, sc->curCss);
+    bool fill = lua_isnoneornil(s, 4) ? true : (lua_toboolean(s, 4) != 0);
+    auto& c = *sc->curCtx;
+    CyberCanvas::PaintStyle ps = resolvePaint(s, 5, c, fill ? sc->curFillGrad : sc->curStrokeGrad, sc->curCss);
     float lw = (float)luaL_optnumber(s, 6, sc->curLineW);
     float al = constrain((float)luaL_optnumber(s, 7, sc->curAlpha), 0.0f, 1.0f);
-    auto& c = *sc->curCtx;
+    float prevA = c.globalAlpha;
     c.beginPath(); c.arc(x, y, r, 0.0f, CyberCanvas::TAU);
     c.globalAlpha = al;
-    if (fill) { c.fillStyle = css; c.fill(); }
-    else { c.strokeStyle = css; c.lineWidth = lw; c.stroke(); }
-    c.globalAlpha = 1.0f;
+    if (fill) { c.fillStyle = ps; c.fill(); }
+    else { c.strokeStyle = ps; c.lineWidth = lw; c.stroke(); }
+    c.globalAlpha = prevA;
     return 0;
   }
   static int l_gfx_arc(lua_State* s) {
@@ -493,12 +1152,13 @@ struct LuaAppScene {
     float x = (float)luaL_checknumber(s, 1), y = (float)luaL_checknumber(s, 2);
     float r = fmaxf(0.4f, (float)luaL_checknumber(s, 3));
     float a0 = (float)luaL_checknumber(s, 4), a1 = (float)luaL_checknumber(s, 5);
-    const char* css = luaL_optstring(s, 6, sc->curCss);
+    auto& c = *sc->curCtx;
+    CyberCanvas::PaintStyle ps = resolvePaint(s, 6, c, sc->curStrokeGrad, sc->curCss);
     float lw = (float)luaL_optnumber(s, 7, sc->curLineW);
     float al = constrain((float)luaL_optnumber(s, 8, sc->curAlpha), 0.0f, 1.0f);
-    auto& c = *sc->curCtx;
+    float prevA = c.globalAlpha;
     c.beginPath(); c.arc(x, y, r, a0, a1);
-    c.strokeStyle = css; c.lineWidth = lw; c.globalAlpha = al; c.stroke(); c.globalAlpha = 1.0f;
+    c.strokeStyle = ps; c.lineWidth = lw; c.globalAlpha = al; c.stroke(); c.globalAlpha = prevA;
     return 0;
   }
   static int l_gfx_ellipse(lua_State* s) {
@@ -508,16 +1168,17 @@ struct LuaAppScene {
     float rx = fmaxf(0.4f, (float)luaL_checknumber(s, 3));
     float ry = fmaxf(0.4f, (float)luaL_checknumber(s, 4));
     float rot = (float)luaL_optnumber(s, 5, 0.0);
-    bool fill = lua_isnoneornil(s, 6) ? false : lua_toboolean(s, 6);
-    const char* css = luaL_optstring(s, 7, sc->curCss);
+    bool fill = lua_isnoneornil(s, 6) ? false : (lua_toboolean(s, 6) != 0);
+    auto& c = *sc->curCtx;
+    CyberCanvas::PaintStyle ps = resolvePaint(s, 7, c, fill ? sc->curFillGrad : sc->curStrokeGrad, sc->curCss);
     float lw = (float)luaL_optnumber(s, 8, sc->curLineW);
     float al = constrain((float)luaL_optnumber(s, 9, sc->curAlpha), 0.0f, 1.0f);
-    auto& c = *sc->curCtx;
+    float prevA = c.globalAlpha;
     c.beginPath(); c.ellipse(x, y, rx, ry, rot, 0.0f, CyberCanvas::TAU);
     c.globalAlpha = al;
-    if (fill) { c.fillStyle = css; c.fill(); }
-    else { c.strokeStyle = css; c.lineWidth = lw; c.stroke(); }
-    c.globalAlpha = 1.0f;
+    if (fill) { c.fillStyle = ps; c.fill(); }
+    else { c.strokeStyle = ps; c.lineWidth = lw; c.stroke(); }
+    c.globalAlpha = prevA;
     return 0;
   }
   static int l_gfx_poly(lua_State* s) {
@@ -525,12 +1186,13 @@ struct LuaAppScene {
     if (!sc || !sc->curCtx || !lua_istable(s, 1)) return 0;
     int n = (int)luaL_len(s, 1);
     if (n < 4) return 0;
-    bool fill = lua_isnoneornil(s, 2) ? true : lua_toboolean(s, 2);
-    bool closed = lua_isnoneornil(s, 3) ? true : lua_toboolean(s, 3);
-    const char* css = luaL_optstring(s, 4, sc->curCss);
+    bool fill = lua_isnoneornil(s, 2) ? true : (lua_toboolean(s, 2) != 0);
+    bool closed = lua_isnoneornil(s, 3) ? true : (lua_toboolean(s, 3) != 0);
+    auto& c = *sc->curCtx;
+    CyberCanvas::PaintStyle ps = resolvePaint(s, 4, c, fill ? sc->curFillGrad : sc->curStrokeGrad, sc->curCss);
     float lw = (float)luaL_optnumber(s, 5, sc->curLineW);
     float al = constrain((float)luaL_optnumber(s, 6, sc->curAlpha), 0.0f, 1.0f);
-    auto& c = *sc->curCtx;
+    float prevA = c.globalAlpha;
     c.beginPath();
     for (int i = 1; i + 1 <= n; i += 2) {
       lua_rawgeti(s, 1, i);
@@ -543,9 +1205,9 @@ struct LuaAppScene {
     }
     if (closed) c.closePath();
     c.globalAlpha = al;
-    if (fill) { c.fillStyle = css; c.fill(); }
-    else { c.strokeStyle = css; c.lineWidth = lw; c.stroke(); }
-    c.globalAlpha = 1.0f;
+    if (fill) { c.fillStyle = ps; c.fill(); }
+    else { c.strokeStyle = ps; c.lineWidth = lw; c.stroke(); }
+    c.globalAlpha = prevA;
     return 0;
   }
   static int l_gfx_glowDot(lua_State* s) {
@@ -557,6 +1219,7 @@ struct LuaAppScene {
     float al = constrain((float)luaL_optnumber(s, 5, 0.92), 0.0f, 1.0f);
     if (x < -16.0f || x > LCD_W + 16.0f || y < -16.0f || y > LCD_H + 16.0f) return 0;
     auto& c = *sc->curCtx;
+    float prevA = c.globalAlpha;
     c.beginPath(); c.arc(x, y, r * 2.15f, 0.0f, CyberCanvas::TAU);
     c.fillStyle = css; c.globalAlpha = al * 0.24f; c.fill();
     c.beginPath(); c.arc(x, y, r, 0.0f, CyberCanvas::TAU);
@@ -565,28 +1228,266 @@ struct LuaAppScene {
       c.beginPath(); c.arc(x, y, r * 0.42f, 0.0f, CyberCanvas::TAU);
       c.fillStyle = "#ffffff"; c.globalAlpha = al * 0.78f; c.fill();
     }
-    c.globalAlpha = 1.0f;
+    c.globalAlpha = prevA;
     return 0;
   }
+  static int l_gfx_measureText(lua_State* s) {
+    LuaAppScene* sc = fromLua(s);
+    const char* txt = luaL_optstring(s, 1, "");
+    int sz = constrain((int)luaL_optinteger(s, 2, 12), 6, 48);
+    if (sc && sc->curCtx) {
+      char fontSpec[28];
+      snprintf(fontSpec, sizeof(fontSpec), "%dpx sans-serif", sz);
+      sc->curCtx->setFont(fontSpec);
+      lua_pushnumber(s, sc->curCtx->measureText(txt));
+    } else {
+      lua_pushnumber(s, (double)strlen(txt) * (sz * 0.55));
+    }
+    return 1;
+  }
   static int l_gfx_text(lua_State* s) {
+    // gfx.text(txt, x, y [, size, align, css_or_gid, alpha, maxWidth, baseline])
     LuaAppScene* sc = fromLua(s);
     if (!sc || !sc->curCtx) return 0;
     const char* txt = luaL_checkstring(s, 1);
     float x = (float)luaL_checknumber(s, 2), y = (float)luaL_checknumber(s, 3);
-    int sz = constrain((int)luaL_optinteger(s, 4, 12), 8, 28);
+    int sz = constrain((int)luaL_optinteger(s, 4, 12), 6, 48);
     const char* align = luaL_optstring(s, 5, "left");
-    const char* css = luaL_optstring(s, 6, sc->curCss);
+    auto& c = *sc->curCtx;
+    CyberCanvas::PaintStyle ps = resolvePaint(s, 6, c, sc->curFillGrad, sc->curCss);
     float al = constrain((float)luaL_optnumber(s, 7, sc->curAlpha), 0.0f, 1.0f);
+    float maxW = (float)luaL_optnumber(s, 8, -1.0);
+    const char* base = luaL_optstring(s, 9, "middle");
     char fontSpec[28];
     snprintf(fontSpec, sizeof(fontSpec), "%dpx sans-serif", sz);
-    auto& c = *sc->curCtx;
+    float prevA = c.globalAlpha;
     c.setFont(fontSpec);
     c.setTextAlign(align);
-    c.setTextBaseline("middle");
-    c.fillStyle = css;
+    c.setTextBaseline(base);
+    c.fillStyle = ps;
     c.globalAlpha = al;
-    c.fillText(txt, x, y);
-    c.globalAlpha = 1.0f;
+    c.fillText(txt, x, y, maxW);
+    c.globalAlpha = prevA;
+    return 0;
+  }
+  static int l_gfx_bayerBackdrop(lua_State* s) {
+    // gfx.bayerBackdrop(topCss, midCss, botCss [, splitY, soilTopCss, soilBotCss])
+    // C++ -O3 4x4 Bayer 有序抖动深海/深空底色直写帧缓冲（<0.35ms 消除暗部色带，0 Lua 循环开销）
+    LuaAppScene* sc = fromLua(s);
+    if (!sc || !sc->curCtx || !sc->curCtx->fb) return 0;
+    CyberCanvas::Color cTop = CyberCanvas::Color::fromCss(luaL_optstring(s, 1, "#000000"));
+    CyberCanvas::Color cMid = CyberCanvas::Color::fromCss(luaL_optstring(s, 2, "#02070c"));
+    CyberCanvas::Color cBot = CyberCanvas::Color::fromCss(luaL_optstring(s, 3, "#040b0e"));
+    int splitY = constrain((int)luaL_optinteger(s, 4, LCD_H), 0, LCD_H);
+    bool hasSoil = (splitY < LCD_H && !lua_isnoneornil(s, 5));
+    CyberCanvas::Color sTop = hasSoil ? CyberCanvas::Color::fromCss(luaL_optstring(s, 5, "#040e0b")) : cBot;
+    CyberCanvas::Color sBot = hasSoil ? CyberCanvas::Color::fromCss(luaL_optstring(s, 6, "#0b2119")) : sTop;
+
+    static const float bayer4[4][4] = {
+      { -1.5f,  0.5f, -1.0f,  1.0f },
+      {  1.5f, -0.5f,  2.0f,  0.0f },
+      { -0.75f, 1.25f,-1.25f, 0.75f},
+      {  1.75f,-0.25f, 1.25f,-0.75f}
+    };
+    uint16_t* fb = sc->curCtx->fb;
+    int waterH = max(1, splitY);
+    int soilH  = max(1, LCD_H - splitY);
+    for (int y = 0; y < LCD_H; y++) {
+      float rBase, gBase, bBase;
+      if (y < splitY) {
+        float t = (float)y / (float)waterH;
+        if (t < 0.58f) {
+          float u = t / 0.58f;
+          rBase = cTop.r + (cMid.r - cTop.r) * u;
+          gBase = cTop.g + (cMid.g - cTop.g) * u;
+          bBase = cTop.b + (cMid.b - cTop.b) * u;
+        } else {
+          float u = (t - 0.58f) / 0.42f;
+          rBase = cMid.r + (cBot.r - cMid.r) * u;
+          gBase = cMid.g + (cBot.g - cMid.g) * u;
+          bBase = cMid.b + (cBot.b - cMid.b) * u;
+        }
+      } else {
+        float u = (float)(y - splitY) / (float)soilH;
+        rBase = sTop.r + (sBot.r - sTop.r) * u;
+        gBase = sTop.g + (sBot.g - sTop.g) * u;
+        bBase = sTop.b + (sBot.b - sTop.b) * u;
+      }
+      uint16_t pat[4];
+      const float* brow = bayer4[y & 3];
+      for (int k = 0; k < 4; k++) {
+        int rr = constrain((int)(rBase + brow[k] + 0.5f), 0, 255);
+        int gg = constrain((int)(gBase + brow[k] + 0.5f), 0, 255);
+        int bb = constrain((int)(bBase + brow[k] + 0.5f), 0, 255);
+        pat[k] = CyberCanvas::Color::pack565((uint8_t)rr, (uint8_t)gg, (uint8_t)bb);
+      }
+      uint32_t pair0 = (uint32_t)pat[0] | ((uint32_t)pat[1] << 16);
+      uint32_t pair1 = (uint32_t)pat[2] | ((uint32_t)pat[3] << 16);
+      uint32_t* row32 = reinterpret_cast<uint32_t*>(fb + y * LCD_W);
+      for (int x32 = 0; x32 < (LCD_W / 2); x32 += 2) {
+        row32[x32]     = pair0;
+        row32[x32 + 1] = pair1;
+      }
+    }
+    return 0;
+  }
+  static int l_gfx_albumImage(lua_State* s) {
+    // gfx.albumImage(idxOrName [, dx, dy, dw, dh, alpha, scanT, fitContentBool]) -> okBool, outX, outY, outW, outH
+    // 从 FFat /album 无损缓存并直绘自适应比例 RGB565 照片（fitContent=true 时自动剥离黑边将真实画面等比缩放到目标框并返回实际贴合框坐标）
+    LuaAppScene* sc = fromLua(s);
+    if (!sc || !sc->curCtx) { lua_pushboolean(s, 0); return 1; }
+    const char* targetName = nullptr;
+    if (lua_isinteger(s, 1) || lua_type(s, 1) == LUA_TNUMBER) {
+      sc->ensureAlbumFileList();
+      if (sc->albumFileCount <= 0) { lua_pushboolean(s, 0); return 1; }
+      int idx = (int)lua_tointeger(s, 1); // 1-based (兼容越界循环取模)
+      int zeroIdx = ((idx - 1) % sc->albumFileCount + sc->albumFileCount) % sc->albumFileCount;
+      targetName = sc->albumFiles[zeroIdx];
+    } else if (lua_type(s, 1) == LUA_TSTRING) {
+      targetName = lua_tostring(s, 1);
+    }
+    if (!targetName || !sc->loadAlbumPhotoByName(targetName)) {
+      lua_pushboolean(s, 0);
+      return 1;
+    }
+    float dx = (float)luaL_optnumber(s, 2, 0.0);
+    float dy = (float)luaL_optnumber(s, 3, 0.0);
+    float dw = (float)luaL_optnumber(s, 4, (double)LCD_W);
+    float dh = (float)luaL_optnumber(s, 5, (double)LCD_H);
+    float al = constrain((float)luaL_optnumber(s, 6, 1.0), 0.0f, 1.0f);
+    float scanT = constrain((float)luaL_optnumber(s, 7, 1.0), 0.0f, 1.0f);
+    bool fitContent = lua_toboolean(s, 8) != 0;
+
+    auto& c = *sc->curCtx;
+    float outX = (float)sc->albumContentX, outY = (float)sc->albumContentY;
+    float outW = (float)sc->albumContentW, outH = (float)sc->albumContentH;
+
+    bool fullScreenFast = (!fitContent && c.fb != nullptr && c.clipBits == 0 && al >= 0.995f &&
+                           c.compositeOp == CyberCanvas::BLEND_SOURCE_OVER &&
+                           fabsf(dx) < 0.5f && fabsf(dy) < 0.5f &&
+                           fabsf(dw - LCD_W) < 0.5f && fabsf(dh - LCD_H) < 0.5f &&
+                           fabsf(c.ctm.a - 1.0f) < 1e-3f && fabsf(c.ctm.d - 1.0f) < 1e-3f &&
+                           fabsf(c.ctm.b) < 1e-3f && fabsf(c.ctm.c) < 1e-3f &&
+                           fabsf(c.ctm.e) < 0.5f && fabsf(c.ctm.f) < 0.5f);
+    if (fullScreenFast) {
+      int wipeY = (scanT >= 0.999f) ? LCD_H : min(LCD_H, sc->albumContentY + (int)(sc->albumContentH * scanT + 0.5f));
+      if (wipeY > 0) {
+        memcpy(c.fb, sc->albumCacheBuf, (size_t)wipeY * LCD_W * sizeof(uint16_t));
+      }
+      if (scanT < 0.999f && wipeY > sc->albumContentY && wipeY < sc->albumContentY + sc->albumContentH) {
+        c.fillStyle = "#5cf4ff";
+        c.fillRect((float)sc->albumContentX, (float)wipeY, (float)sc->albumContentW, 2.0f);
+      }
+    } else if (fitContent && sc->albumContentW > 0 && sc->albumContentH > 0) {
+      float scFit = fminf(dw / (float)sc->albumContentW, dh / (float)sc->albumContentH);
+      outW = fmaxf(1.0f, floorf(sc->albumContentW * scFit + 0.5f));
+      outH = fmaxf(1.0f, floorf(sc->albumContentH * scFit + 0.5f));
+      outX = floorf(dx + (dw - outW) * 0.5f + 0.5f);
+      outY = floorf(dy + (dh - outH) * 0.5f + 0.5f);
+      float fullW = LCD_W * scFit, fullH = LCD_H * scFit;
+      float fullX = outX - sc->albumContentX * scFit, fullY = outY - sc->albumContentY * scFit;
+      float visH = (scanT >= 0.999f) ? outH : fmaxf(0.0f, outH * scanT);
+      if (visH > 0.5f) {
+        c.save();
+        c.beginPath();
+        c.rect(outX, outY, outW, visH);
+        c.clip();
+        c.globalAlpha *= al;
+        CyberCanvas::RGB565Image img{ LCD_W, LCD_H, sc->albumCacheBuf };
+        c.drawImage(img, fullX, fullY, fullW, fullH, false);
+        c.restore();
+      }
+      if (scanT < 0.999f && visH > 1.0f && visH < outH) {
+        c.fillStyle = "#5cf4ff";
+        c.fillRect(outX, outY + visH, outW, 2.0f);
+      }
+    } else {
+      outX = dx; outY = dy; outW = dw; outH = dh;
+      float prevA = c.globalAlpha;
+      c.globalAlpha = prevA * al;
+      CyberCanvas::RGB565Image img{ LCD_W, LCD_H, sc->albumCacheBuf };
+      c.drawImage(img, dx, dy, dw, dh, false);
+      c.globalAlpha = prevA;
+    }
+    lua_pushboolean(s, 1);
+    lua_pushnumber(s, outX);
+    lua_pushnumber(s, outY);
+    lua_pushnumber(s, outW);
+    lua_pushnumber(s, outH);
+    return 5;
+  }
+  static int l_gfx_rgb565(lua_State* s) {
+    // gfx.rgb565(rawBytesStr, w, h [, dx, dy, dw, dh, radialSoftMask, alpha])
+    LuaAppScene* sc = fromLua(s);
+    if (!sc || !sc->curCtx) return 0;
+    size_t rawLen = 0;
+    const char* raw = luaL_checklstring(s, 1, &rawLen);
+    int w = (int)luaL_checkinteger(s, 2);
+    int h = (int)luaL_checkinteger(s, 3);
+    if (w <= 0 || h <= 0 || rawLen < (size_t)w * (size_t)h * 2u) return 0;
+    float dx = (float)luaL_optnumber(s, 4, 0.0);
+    float dy = (float)luaL_optnumber(s, 5, 0.0);
+    float dw = (float)luaL_optnumber(s, 6, (double)w);
+    float dh = (float)luaL_optnumber(s, 7, (double)h);
+    bool radial = lua_toboolean(s, 8) != 0;
+    float al = constrain((float)luaL_optnumber(s, 9, sc->curAlpha), 0.0f, 1.0f);
+    auto& c = *sc->curCtx;
+    float prevA = c.globalAlpha;
+    c.globalAlpha = prevA * al;
+    CyberCanvas::RGB565Image img{ w, h, reinterpret_cast<const uint16_t*>(raw) };
+    c.drawImage(img, dx, dy, dw, dh, radial);
+    c.globalAlpha = prevA;
+    return 0;
+  }
+
+  static int l_gfx_bgSave(lua_State* s) {
+    // gfx.bgSave(keyInt) -> 将当前 320x240 帧缓冲快照存入 PSRAM 静态背景缓存
+    LuaAppScene* sc = fromLua(s);
+    if (!sc || !sc->curCtx || !sc->curCtx->fb) return 0;
+    int key = (int)luaL_checkinteger(s, 1);
+    if (!sc->bgCacheBuf) {
+      sc->bgCacheBuf = (uint16_t*)ps_malloc(ALBUM_BYTES);
+      if (!sc->bgCacheBuf) sc->bgCacheBuf = (uint16_t*)malloc(ALBUM_BYTES);
+      if (!sc->bgCacheBuf) return 0;
+    }
+    memcpy(sc->bgCacheBuf, sc->curCtx->fb, ALBUM_BYTES);
+    sc->bgCacheKey = key;
+    return 0;
+  }
+
+  static int l_gfx_bgCache(lua_State* s) {
+    // gfx.bgCache(keyInt [, dxInt]) -> hitBool (命中时 0.08ms 原生 memcpy 铺满静态背景并返回 true)
+    LuaAppScene* sc = fromLua(s);
+    if (!sc || !sc->curCtx || !sc->curCtx->fb) { lua_pushboolean(s, 0); return 1; }
+    int key = (int)luaL_checkinteger(s, 1);
+    int dx  = (int)luaL_optinteger(s, 2, 0);
+    if (!sc->bgCacheBuf || sc->bgCacheKey != key) {
+      lua_pushboolean(s, 0);
+      return 1;
+    }
+    uint16_t* dst = sc->curCtx->fb;
+    const uint16_t* src = sc->bgCacheBuf;
+    if (dx == 0) {
+      memcpy(dst, src, ALBUM_BYTES);
+    } else {
+      memset(dst, 0, ALBUM_BYTES);
+      int copyW = LCD_W - abs(dx);
+      if (copyW > 0) {
+        int srcX = (dx < 0) ? -dx : 0;
+        int dstX = (dx > 0) ?  dx : 0;
+        size_t rowBytes = (size_t)copyW * sizeof(uint16_t);
+        for (int y = 0; y < LCD_H; y++) {
+          memcpy(dst + y * LCD_W + dstX, src + y * LCD_W + srcX, rowBytes);
+        }
+      }
+    }
+    lua_pushboolean(s, 1);
+    return 1;
+  }
+
+  static int l_gfx_autoClear(lua_State* s) {
+    LuaAppScene* sc = fromLua(s);
+    if (sc) sc->skipAutoClear = !lua_toboolean(s, 1);
     return 0;
   }
 
@@ -1143,6 +2044,1212 @@ struct LuaAppScene {
     return 0;
   }
 
+  // ===== HoloBioAccel 原生 C++ 3D 生物运动学与全息生态加速算子绑定 =====
+  static inline float luaTblFloat(lua_State* s, int idx, const char* key, float def = 0.0f) {
+    lua_getfield(s, idx, key);
+    float v = lua_isnumber(s, -1) ? (float)lua_tonumber(s, -1) : def;
+    lua_pop(s, 1);
+    return v;
+  }
+  static inline int luaTblInt(lua_State* s, int idx, const char* key, int def = 0) {
+    lua_getfield(s, idx, key);
+    int v = lua_isnumber(s, -1) ? (int)lua_tointeger(s, -1) : def;
+    lua_pop(s, 1);
+    return v;
+  }
+  static inline bool luaTblBool(lua_State* s, int idx, const char* key, bool def = false) {
+    lua_getfield(s, idx, key);
+    bool v = lua_isnoneornil(s, -1) ? def : (lua_toboolean(s, -1) != 0);
+    lua_pop(s, 1);
+    return v;
+  }
+
+  static void fillBioPoseFromFishTable(lua_State* s, int idx, HoloBioAccel::BioPose& p, float camCx) {
+    p = HoloBioAccel::BioPose{};
+    p.camCx        = camCx;
+    p.kind         = luaTblInt(s, idx, "kind", 0);
+    p.x            = luaTblFloat(s, idx, "x", 160.0f);
+    p.y            = luaTblFloat(s, idx, "y", 120.0f);
+    p.z            = luaTblFloat(s, idx, "z", 0.0f);
+    p.size         = luaTblFloat(s, idx, "size", 1.0f);
+    p.yaw          = luaTblFloat(s, idx, "yaw", 0.0f);
+    p.pitch        = luaTblFloat(s, idx, "pitch", 0.0f);
+    p.roll         = luaTblFloat(s, idx, "roll", 0.0f);
+    p.beat         = luaTblFloat(s, idx, "beat", 0.0f);
+    p.effort       = luaTblFloat(s, idx, "effort", 0.65f);
+    p.bend         = luaTblFloat(s, idx, "bend", 0.0f);
+    p.inflate      = luaTblFloat(s, idx, "inflate", 0.0f);
+    p.perch        = luaTblFloat(s, idx, "perch", 0.0f);
+    p.stride       = luaTblFloat(s, idx, "stride", 0.0f);
+    p.vx           = luaTblFloat(s, idx, "vx", 0.0f);
+    p.vz           = luaTblFloat(s, idx, "vz", 0.0f);
+    p.bell         = luaTblFloat(s, idx, "bell", 0.0f);
+    p.trailX       = luaTblFloat(s, idx, "trailX", 0.0f);
+    p.trailZ       = luaTblFloat(s, idx, "trailZ", 0.0f);
+    p.trailStretch = luaTblFloat(s, idx, "trailStretch", 0.0f);
+    p.tailEscape   = luaTblFloat(s, idx, "tailEscape", 0.0f);
+    p.phase        = luaTblFloat(s, idx, "phase", 0.0f);
+    p.isCherry     = luaTblBool(s, idx, "isCherryShrimp", false);
+    p.hasManta     = luaTblBool(s, idx, "hasManta", p.kind == HoloBioAccel::BIO_RAY);
+    if (p.hasManta) {
+      lua_getfield(s, idx, "manta");
+      if (lua_istable(s, -1)) {
+        int mi = lua_gettop(s);
+        p.mYaw      = luaTblFloat(s, mi, "yaw", 0.0f);
+        p.mPitch    = luaTblFloat(s, mi, "pitch", 0.0f);
+        p.mRoll     = luaTblFloat(s, mi, "roll", 0.0f);
+        p.mZ        = luaTblFloat(s, mi, "z", p.z);
+        p.mPhase    = luaTblFloat(s, mi, "phase", 0.0f);
+        p.mEffort   = luaTblFloat(s, mi, "effort", 0.8f);
+        p.mTurnBias = luaTblFloat(s, mi, "turnBias", 0.0f);
+      }
+      lua_pop(s, 1);
+    }
+    lua_getfield(s, idx, "bite");
+    if (lua_istable(s, -1)) {
+      int bi = lua_gettop(s);
+      p.biteActive = luaTblBool(s, bi, "active", false);
+      if (p.biteActive) {
+        p.biteX   = luaTblFloat(s, bi, "x", p.x);
+        p.biteY   = luaTblFloat(s, bi, "y", p.y);
+        p.biteAge = luaTblFloat(s, bi, "age", 0.0f);
+      }
+    }
+    lua_pop(s, 1);
+  }
+
+  static int l_holo_bioPose(lua_State* s) {
+    // holo.bioPose(fishTable [, camCx]) OR holo.bioPose(kind, x, y, z, size, yaw, pitch, roll, beat, effort, bend, inflate [, camCx])
+    LuaAppScene* sc = fromLua(s);
+    if (!sc) return 0;
+    if (lua_istable(s, 1)) {
+      float camCx = (float)luaL_optnumber(s, 2, 160.0);
+      fillBioPoseFromFishTable(s, 1, sc->curBio, camCx);
+    } else {
+      auto& p = sc->curBio;
+      p = HoloBioAccel::BioPose{};
+      p.kind    = (int)luaL_optinteger(s, 1, 0);
+      p.x       = (float)luaL_optnumber(s, 2, 160.0);
+      p.y       = (float)luaL_optnumber(s, 3, 120.0);
+      p.z       = (float)luaL_optnumber(s, 4, 0.0);
+      p.size    = (float)luaL_optnumber(s, 5, 1.0);
+      p.yaw     = (float)luaL_optnumber(s, 6, 0.0);
+      p.pitch   = (float)luaL_optnumber(s, 7, 0.0);
+      p.roll    = (float)luaL_optnumber(s, 8, 0.0);
+      p.beat    = (float)luaL_optnumber(s, 9, 0.0);
+      p.effort  = (float)luaL_optnumber(s, 10, 0.65);
+      p.bend    = (float)luaL_optnumber(s, 11, 0.0);
+      p.inflate = (float)luaL_optnumber(s, 12, 0.0);
+      p.camCx   = (float)luaL_optnumber(s, 13, 160.0);
+    }
+    sc->curBio.prepare();
+    lua_pushnumber(s, (sc->curBio.cy < 0.0f) ? -1.0 : 1.0);
+    lua_pushnumber(s, sc->curBio.cy);
+    lua_pushnumber(s, sc->curBio.sy);
+    lua_pushnumber(s, sc->curBio.scale);
+    return 4;
+  }
+
+  static int l_holo_bioMouth(lua_State* s) {
+    // holo.bioMouth(fishTable) -> mx, my, mz
+    if (!lua_istable(s, 1)) return 0;
+    HoloBioAccel::BioPose p;
+    fillBioPoseFromFishTable(s, 1, p, 160.0f);
+    p.prepare();
+    Holo3D::Vec3 m = p.mouthWorld(HoloBioAccel::ensureTables());
+    lua_pushnumber(s, m[0]);
+    lua_pushnumber(s, m[1]);
+    lua_pushnumber(s, m[2]);
+    return 3;
+  }
+
+  static int l_holo_bioBody(lua_State* s) {
+    // holo.bioBody([isCherryBool, edgeCss, fillCss])
+    LuaAppScene* sc = fromLua(s);
+    if (!sc || !sc->curCtx) return 0;
+    if (!lua_isnoneornil(s, 1)) sc->curBio.isCherry = (lua_toboolean(s, 1) != 0);
+    const char* edge = lua_isnoneornil(s, 2) ? nullptr : lua_tostring(s, 2);
+    const char* fill = lua_isnoneornil(s, 3) ? nullptr : lua_tostring(s, 3);
+    HoloBioAccel::drawBioBody(*sc->curCtx, HoloBioAccel::ensureTables(), sc->curBio, edge, fill);
+    return 0;
+  }
+
+  static int l_holo_bioPectoral(lua_State* s) {
+    // holo.bioPectoral(side, brightness, c0Css, c1Css)
+    LuaAppScene* sc = fromLua(s);
+    if (!sc || !sc->curCtx) return 0;
+    float side = (float)luaL_checknumber(s, 1);
+    float br   = (float)luaL_optnumber(s, 2, 1.0);
+    const char* c0 = luaL_optstring(s, 3, "#69efff");
+    const char* c1 = luaL_optstring(s, 4, "#fb719e");
+    HoloBioAccel::drawBioPectoral(*sc->curCtx, HoloBioAccel::ensureTables(), sc->curBio, side, br, c0, c1);
+    return 0;
+  }
+
+  static int l_holo_bioFin(lua_State* s) {
+    // holo.bioFin(colorCss, tail, reach, span [, root])
+    LuaAppScene* sc = fromLua(s);
+    if (!sc || !sc->curCtx) return 0;
+    const char* col = luaL_checkstring(s, 1);
+    float tail  = (float)luaL_checknumber(s, 2);
+    float reach = (float)luaL_checknumber(s, 3);
+    float span  = (float)luaL_checknumber(s, 4);
+    float root  = (float)luaL_optnumber(s, 5, -12.0);
+    HoloBioAccel::drawBioFin(*sc->curCtx, HoloBioAccel::ensureTables(), sc->curBio, col, tail, reach, span, root);
+    return 0;
+  }
+
+  static int l_holo_bioDot(lua_State* s) {
+    LuaAppScene* sc = fromLua(s);
+    if (!sc || !sc->curCtx) return 0;
+    float lx  = (float)luaL_checknumber(s, 1);
+    float ly  = (float)luaL_checknumber(s, 2);
+    float r   = (float)luaL_checknumber(s, 3);
+    const char* col = luaL_checkstring(s, 4);
+    float side = (float)luaL_optnumber(s, 5, 0.0);
+    float op   = (float)luaL_optnumber(s, 6, 1.0);
+    HoloBioAccel::drawBioDot(*sc->curCtx, HoloBioAccel::ensureTables(), sc->curBio, lx, ly, r, col, side, op);
+    return 0;
+  }
+
+  static int l_holo_bioEye(lua_State* s) {
+    LuaAppScene* sc = fromLua(s);
+    if (!sc || !sc->curCtx) return 0;
+    float lx = (float)luaL_checknumber(s, 1);
+    float ly = (float)luaL_checknumber(s, 2);
+    float r  = (float)luaL_checknumber(s, 3);
+    const char* col = luaL_checkstring(s, 4);
+    HoloBioAccel::drawBioEye(*sc->curCtx, HoloBioAccel::ensureTables(), sc->curBio, lx, ly, r, col);
+    return 0;
+  }
+
+  static int l_holo_pBegin(lua_State* s) {
+    LuaAppScene* sc = fromLua(s);
+    if (sc && sc->curCtx) sc->curBio.pBegin(*sc->curCtx);
+    return 0;
+  }
+  static int l_holo_pMove(lua_State* s) {
+    LuaAppScene* sc = fromLua(s);
+    if (sc && sc->curCtx) {
+      sc->curBio.pMove(*sc->curCtx, HoloBioAccel::ensureTables(),
+                       (float)luaL_checknumber(s, 1), (float)luaL_checknumber(s, 2), (float)luaL_optnumber(s, 3, 0.0));
+    }
+    return 0;
+  }
+  static int l_holo_pLine(lua_State* s) {
+    LuaAppScene* sc = fromLua(s);
+    if (sc && sc->curCtx) {
+      sc->curBio.pLine(*sc->curCtx, HoloBioAccel::ensureTables(),
+                       (float)luaL_checknumber(s, 1), (float)luaL_checknumber(s, 2), (float)luaL_optnumber(s, 3, 0.0));
+    }
+    return 0;
+  }
+  static int l_holo_pQuad(lua_State* s) {
+    LuaAppScene* sc = fromLua(s);
+    if (sc && sc->curCtx) {
+      sc->curBio.pQuad(*sc->curCtx, HoloBioAccel::ensureTables(),
+                       (float)luaL_checknumber(s, 1), (float)luaL_checknumber(s, 2),
+                       (float)luaL_checknumber(s, 3), (float)luaL_checknumber(s, 4),
+                       (float)luaL_optnumber(s, 5, 0.0), (float)luaL_optnumber(s, 6, 0.0));
+    }
+    return 0;
+  }
+  static int l_holo_pBez(lua_State* s) {
+    LuaAppScene* sc = fromLua(s);
+    if (sc && sc->curCtx) {
+      sc->curBio.pBez(*sc->curCtx, HoloBioAccel::ensureTables(),
+                      (float)luaL_checknumber(s, 1), (float)luaL_checknumber(s, 2),
+                      (float)luaL_checknumber(s, 3), (float)luaL_checknumber(s, 4),
+                      (float)luaL_checknumber(s, 5), (float)luaL_checknumber(s, 6));
+    }
+    return 0;
+  }
+  static int l_holo_pEnd(lua_State* s) {
+    LuaAppScene* sc = fromLua(s);
+    if (sc && sc->curCtx) {
+      sc->curBio.pEnd(*sc->curCtx, luaL_checkstring(s, 1),
+                      (float)luaL_checknumber(s, 2), (float)luaL_optnumber(s, 3, 1.0));
+    }
+    return 0;
+  }
+
+  static int l_holo_bioAnimal(lua_State* s) {
+    // holo.bioAnimal(fishTable, simTime [, camCx])
+    LuaAppScene* sc = fromLua(s);
+    if (!sc || !sc->curCtx || !lua_istable(s, 1)) return 0;
+    float simTime = (float)luaL_optnumber(s, 2, 0.0);
+    float camCx   = (float)luaL_optnumber(s, 3, 160.0);
+    fillBioPoseFromFishTable(s, 1, sc->curBio, camCx);
+    HoloBioAccel::drawBioAnimal(*sc->curCtx, sc->curBio, simTime);
+    return 0;
+  }
+
+  static int l_holo_seaweed2d(lua_State* s) {
+    // holo.seaweed2d(plantTable [, camCx])
+    LuaAppScene* sc = fromLua(s);
+    if (!sc || !sc->curCtx || !lua_istable(s, 1)) return 0;
+    float camCx = (float)luaL_optnumber(s, 2, 160.0);
+    HoloBioAccel::SeaweedPlantData pl{};
+    pl.kind   = luaTblInt(s, 1, "kind", 0);
+    pl.x      = luaTblFloat(s, 1, "x", 160.0f);
+    pl.y      = luaTblFloat(s, 1, "y", 218.0f);
+    pl.growth = luaTblFloat(s, 1, "growth", 1.0f);
+    pl.bend   = luaTblFloat(s, 1, "bend", 0.0f);
+    pl.time   = luaTblFloat(s, 1, "time", 0.0f);
+    lua_getfield(s, 1, "shoots");
+    if (lua_istable(s, -1)) {
+      int shTbl = lua_gettop(s);
+      int n = std::min((int)luaL_len(s, shTbl), 8);
+      pl.shootCount = n;
+      for (int i = 0; i < n; i++) {
+        lua_rawgeti(s, shTbl, i + 1);
+        if (lua_istable(s, -1)) {
+          int si = lua_gettop(s);
+          pl.shoots[i].root   = luaTblFloat(s, si, "root", 0.0f);
+          pl.shoots[i].reach  = luaTblFloat(s, si, "reach", 0.0f);
+          pl.shoots[i].height = luaTblFloat(s, si, "height", 20.0f);
+          pl.shoots[i].curve  = luaTblFloat(s, si, "curve", 0.0f);
+          pl.shoots[i].phase  = luaTblFloat(s, si, "phase", 0.0f);
+          pl.shoots[i].width  = luaTblFloat(s, si, "width", 1.0f);
+          pl.shoots[i].nodes  = luaTblInt(s, si, "nodes", 4);
+        }
+        lua_pop(s, 1);
+      }
+    }
+    lua_pop(s, 1);
+    HoloBioAccel::drawBioSeaweed(*sc->curCtx, camCx, pl);
+    return 0;
+  }
+
+  static int l_holo_scapeStem3d(lua_State* s) {
+    // holo.scapeStem3d(stemTable, simTime [, camCx])
+    LuaAppScene* sc = fromLua(s);
+    if (!sc || !sc->curCtx || !lua_istable(s, 1)) return 0;
+    float simTime = (float)luaL_optnumber(s, 2, 0.0);
+    float camCx   = (float)luaL_optnumber(s, 3, 160.0);
+    HoloBioAccel::drawBioScapeStem(
+      *sc->curCtx, camCx, simTime,
+      luaTblFloat(s, 1, "x", 160.0f),
+      luaTblFloat(s, 1, "z", 0.0f),
+      luaTblFloat(s, 1, "baseY", 218.0f),
+      luaTblFloat(s, 1, "height", 80.0f),
+      luaTblFloat(s, 1, "curve", 0.0f),
+      luaTblFloat(s, 1, "phase", 0.0f),
+      luaTblFloat(s, 1, "flex", 1.0f),
+      luaTblFloat(s, 1, "bend", 0.0f),
+      luaTblInt(s, 1, "nodes", 2)
+    );
+    return 0;
+  }
+
+  static int l_holo_scapeCarpet3d(lua_State* s) {
+    // holo.scapeCarpet3d(tuftOrListTable, simTime [, camCx])
+    LuaAppScene* sc = fromLua(s);
+    if (!sc || !sc->curCtx || !lua_istable(s, 1)) return 0;
+    float simTime = (float)luaL_optnumber(s, 2, 0.0);
+    float camCx   = (float)luaL_optnumber(s, 3, 160.0);
+    lua_getfield(s, 1, "x");
+    bool singleTuft = lua_isnumber(s, -1);
+    lua_pop(s, 1);
+    if (singleTuft) {
+      HoloBioAccel::drawBioCarpetTuft(
+        *sc->curCtx, camCx, simTime,
+        luaTblFloat(s, 1, "x", 160.0f),
+        luaTblFloat(s, 1, "z", 0.0f),
+        luaTblFloat(s, 1, "baseY", 218.0f),
+        luaTblFloat(s, 1, "height", 8.0f),
+        luaTblFloat(s, 1, "spread", 6.0f),
+        luaTblFloat(s, 1, "phase", 0.0f),
+        luaTblFloat(s, 1, "bend", 0.0f),
+        luaTblInt(s, 1, "blades", 6)
+      );
+      return 0;
+    }
+    int n = (int)luaL_len(s, 1);
+    for (int i = 1; i <= n; i++) {
+      lua_rawgeti(s, 1, i);
+      if (lua_istable(s, -1)) {
+        int ti = lua_gettop(s);
+        HoloBioAccel::drawBioCarpetTuft(
+          *sc->curCtx, camCx, simTime,
+          luaTblFloat(s, ti, "x", 160.0f),
+          luaTblFloat(s, ti, "z", 0.0f),
+          luaTblFloat(s, ti, "baseY", 218.0f),
+          luaTblFloat(s, ti, "height", 8.0f),
+          luaTblFloat(s, ti, "spread", 6.0f),
+          luaTblFloat(s, ti, "phase", 0.0f),
+          luaTblFloat(s, ti, "bend", 0.0f),
+          luaTblInt(s, ti, "blades", 6)
+        );
+      }
+      lua_pop(s, 1);
+    }
+    return 0;
+  }
+
+  static int l_holo_aquaShadows(lua_State* s) {
+    // holo.aquaShadows(fishListTable, tankMode [, camCx])
+    LuaAppScene* sc = fromLua(s);
+    if (!sc || !sc->curCtx || !lua_istable(s, 1)) return 0;
+    int tankMode = (int)luaL_optinteger(s, 2, 0);
+    float camCx  = (float)luaL_optnumber(s, 3, 160.0);
+    auto& ctx = *sc->curCtx;
+    int n = (int)luaL_len(s, 1);
+    for (int i = 1; i <= n; i++) {
+      lua_rawgeti(s, 1, i);
+      if (lua_istable(s, -1)) {
+        int fi = lua_gettop(s);
+        int kind = luaTblInt(s, fi, "kind", 0);
+        float fx = luaTblFloat(s, fi, "x", 160.0f);
+        float fy = luaTblFloat(s, fi, "y", 120.0f);
+        float fz = luaTblFloat(s, fi, "z", 0.0f);
+        float sz = luaTblFloat(s, fi, "size", 1.0f);
+        bool hasM = luaTblBool(s, fi, "hasManta", kind == HoloBioAccel::BIO_RAY);
+        if (hasM) {
+          lua_getfield(s, fi, "manta");
+          if (lua_istable(s, -1)) fz = luaTblFloat(s, lua_gettop(s), "z", fz);
+          lua_pop(s, 1);
+        }
+        if (tankMode == 1) {
+          float sy = HoloBioAccel::aquasoilY(fx, fz);
+          float gap = sy - fy;
+          if (gap <= 75.0f) {
+            float op = 0.58f * HoloBioAccel::clampf(1.0f - gap / 82.0f, 0.0f, 1.0f);
+            if (op >= 0.04f) {
+              Holo3D::ProjPt g = HoloBioAccel::projectSpace(camCx, fx, sy + 1.0f, fz);
+              float span = sz * g.scale * 8.5f;
+              ctx.beginPath();
+              ctx.ellipse(g.x, g.y, span, span * 0.24f, 0.0f, 0.0f, CyberCanvas::TAU);
+              ctx.closePath();
+              ctx.fillStyle = "#010604";
+              ctx.globalAlpha = op;
+              ctx.fill();
+              ctx.globalAlpha = 1.0f;
+            }
+          }
+        } else {
+          float gap = HoloBioAccel::BIO_BED_Y - fy;
+          if (gap <= 78.0f) {
+            float op = 0.62f * HoloBioAccel::clampf(1.0f - gap / 85.0f, 0.0f, 1.0f);
+            if (op >= 0.04f) {
+              Holo3D::ProjPt g = HoloBioAccel::projectSpace(camCx, fx, HoloBioAccel::BIO_BED_Y, fz);
+              float baseSpan = (kind == HoloBioAccel::BIO_WHALE) ? 26.0f
+                             : (HoloBioAccel::isShark(kind) ? 18.0f : (hasM ? 15.0f : 9.0f));
+              float span = sz * HoloBioAccel::depthScale(fz) * baseSpan;
+              ctx.beginPath();
+              ctx.ellipse(g.x, g.y, span, span * 0.24f, 0.0f, 0.0f, CyberCanvas::TAU);
+              ctx.closePath();
+              ctx.fillStyle = "#010508";
+              ctx.globalAlpha = op;
+              ctx.fill();
+              ctx.globalAlpha = 1.0f;
+            }
+          }
+        }
+      }
+      lua_pop(s, 1);
+    }
+    return 0;
+  }
+
+  static int l_holo_aquaMotes(lua_State* s) {
+    // holo.aquaMotes(motesListTable, simTime, colCss, mirrorBool [, camCx])
+    LuaAppScene* sc = fromLua(s);
+    if (!sc || !sc->curCtx || !lua_istable(s, 1)) return 0;
+    float simTime   = (float)luaL_optnumber(s, 2, 0.0);
+    const char* col = luaL_optstring(s, 3, "#84c5cc");
+    bool mirror     = lua_toboolean(s, 4) != 0;
+    float camCx     = (float)luaL_optnumber(s, 5, 160.0);
+    auto& ctx = *sc->curCtx;
+    const auto& tb = HoloBioAccel::ensureTables();
+    uint16_t c16 = (col && col[1] == '7') ? CyberCanvas::Color::pack565(123, 224, 184)
+                                          : CyberCanvas::Color::pack565(132, 197, 204);
+    int n = (int)luaL_len(s, 1);
+    for (int i = 1; i <= n; i++) {
+      lua_rawgeti(s, 1, i);
+      if (lua_istable(s, -1)) {
+        int mi = lua_gettop(s);
+        float mx0 = luaTblFloat(s, mi, "x", 0.0f);
+        float my0 = luaTblFloat(s, mi, "y", 0.0f);
+        float mz  = luaTblFloat(s, mi, "z", 0.0f);
+        float spd = luaTblFloat(s, mi, "speed", 4.0f);
+        float ph  = luaTblFloat(s, mi, "phase", 0.0f);
+        float mx = mx0 + HoloBioAccel::fastSinf(tb, simTime * 0.55f + ph) * 7.0f;
+        float my = fmodf(fmodf(my0 - spd * simTime, 240.0f) + 240.0f, 240.0f);
+        float scD = HoloBioAccel::depthScale(mz);
+        float alpha = (0.20f + HoloBioAccel::fastSinf(tb, ph + simTime * 0.8f) * 0.1f) * scD;
+        if (alpha > 0.02f) {
+          Holo3D::ProjPt pt = HoloBioAccel::projectSpace(camCx, mx, my, mz);
+          if (ctx.fb) {
+            int ix = (int)roundf(pt.x);
+            int iy = mirror ? (239 - (int)roundf(pt.y)) : (int)roundf(pt.y);
+            if (ix >= 0 && ix < 320 && iy >= 0 && iy < 240) {
+              uint8_t a8 = (uint8_t)HoloBioAccel::clampf(alpha * 255.0f, 0.0f, 255.0f);
+              uint16_t* px = ctx.fb + iy * 320 + ix;
+              *px = HoloBioAccel::blend565LE(*px, c16, a8);
+            }
+          } else {
+            HoloBioAccel::aquaPoint(ctx, pt.x, pt.y, 0.68f * scD, col, HoloBioAccel::clampf(alpha, 0.0f, 1.0f));
+          }
+        }
+      }
+      lua_pop(s, 1);
+    }
+    return 0;
+  }
+
+  static int l_holo_flockBatch(lua_State* s) {
+    // holo.flockBatch(fishListTable, tankMode, biteFishId) -> populates f.flx, f.fly, f.flz
+    if (!lua_istable(s, 1)) return 0;
+    int tankMode = (int)luaL_optinteger(s, 2, 0);
+    uint32_t biteId = (uint32_t)luaL_optinteger(s, 3, 0);
+    int n = std::min((int)luaL_len(s, 1), 32);
+    if (n <= 0) return 0;
+    HoloBioAccel::FlockNode nodes[32];
+    for (int i = 0; i < n; i++) {
+      lua_rawgeti(s, 1, i + 1);
+      if (lua_istable(s, -1)) {
+        int fi = lua_gettop(s);
+        nodes[i].id   = (uint32_t)luaTblInt(s, fi, "id", 0);
+        nodes[i].kind = luaTblInt(s, fi, "kind", 0);
+        bool hasM = luaTblBool(s, fi, "hasManta", nodes[i].kind == HoloBioAccel::BIO_RAY);
+        float et = luaTblFloat(s, fi, "entryTimer", 0.0f);
+        float ed = luaTblFloat(s, fi, "entryDelay", 0.0f);
+        nodes[i].validPeer = (et <= 0.0f && ed <= 0.0f);
+        nodes[i].x    = luaTblFloat(s, fi, "x", 0.0f);
+        nodes[i].y    = luaTblFloat(s, fi, "y", 0.0f);
+        float fz = luaTblFloat(s, fi, "z", 0.0f);
+        if (hasM) {
+          lua_getfield(s, fi, "manta");
+          if (lua_istable(s, -1)) fz = luaTblFloat(s, lua_gettop(s), "z", fz);
+          lua_pop(s, 1);
+        }
+        nodes[i].z    = fz;
+        nodes[i].vx   = luaTblFloat(s, fi, "vx", 0.0f);
+        nodes[i].vy   = luaTblFloat(s, fi, "vy", 0.0f);
+        nodes[i].vz   = luaTblFloat(s, fi, "vz", 0.0f);
+        nodes[i].size = luaTblFloat(s, fi, "size", 1.0f);
+      } else {
+        nodes[i] = {};
+      }
+      lua_pop(s, 1);
+    }
+    HoloBioAccel::computeFlockBatch(nodes, n, tankMode, biteId);
+    for (int i = 0; i < n; i++) {
+      lua_rawgeti(s, 1, i + 1);
+      if (lua_istable(s, -1)) {
+        lua_pushnumber(s, nodes[i].flx); lua_setfield(s, -2, "flx");
+        lua_pushnumber(s, nodes[i].fly); lua_setfield(s, -2, "fly");
+        lua_pushnumber(s, nodes[i].flz); lua_setfield(s, -2, "flz");
+      }
+      lua_pop(s, 1);
+    }
+    return 0;
+  }
+
+  static HoloBioAccel::BioWorld* ensureBioWorld(LuaAppScene* sc) {
+    if (!sc) return nullptr;
+    if (!sc->bioWorld) {
+#ifdef ARDUINO
+      sc->bioWorld = (HoloBioAccel::BioWorld*)ps_malloc(sizeof(HoloBioAccel::BioWorld));
+#endif
+      if (!sc->bioWorld) sc->bioWorld = (HoloBioAccel::BioWorld*)malloc(sizeof(HoloBioAccel::BioWorld));
+      if (sc->bioWorld) {
+        *sc->bioWorld = HoloBioAccel::BioWorld{};
+        sc->bioWorld->resetTransient();
+      }
+    }
+    return sc->bioWorld;
+  }
+
+  static int l_holo_aquaSync(lua_State* s) {
+    // holo.aquaSync(tankMode, fishTbl [, plantsTbl, stemsTbl, carpetTbl, mossTbl, motesTbl, reefX, reefY])
+    LuaAppScene* sc = fromLua(s);
+    HoloBioAccel::BioWorld* bw = ensureBioWorld(sc);
+    if (!bw) return 0;
+
+    bw->tankMode = (int)luaL_optinteger(s, 1, 0);
+    bw->resetTransient();
+    if (!lua_isnoneornil(s, 8)) bw->reefX = (float)lua_tonumber(s, 8);
+    if (!lua_isnoneornil(s, 9)) bw->reefY = (float)lua_tonumber(s, 9);
+
+    if (lua_istable(s, 2)) {
+      int nf = std::min((int)luaL_len(s, 2), HoloBioAccel::BioWorld::MAX_FISH);
+      bw->fishCount = nf;
+      for (int i = 0; i < nf; i++) {
+        lua_rawgeti(s, 2, i + 1);
+        auto& dst = bw->fish[i];
+        dst = {};
+        if (lua_istable(s, -1)) {
+          int fi = lua_gettop(s);
+          dst.id     = (uint32_t)luaTblInt(s, fi, "id", i + 1);
+          if (dst.id >= bw->nextFishId) bw->nextFishId = dst.id + 1u;
+          dst.kind   = luaTblInt(s, fi, "kind", 0);
+          dst.x      = luaTblFloat(s, fi, "x", 160.0f);
+          dst.y      = luaTblFloat(s, fi, "y", 120.0f);
+          dst.z      = luaTblFloat(s, fi, "z", 0.0f);
+          dst.vx     = luaTblFloat(s, fi, "vx", 0.0f);
+          dst.vy     = luaTblFloat(s, fi, "vy", 0.0f);
+          dst.vz     = luaTblFloat(s, fi, "vz", 0.0f);
+          dst.ax     = luaTblFloat(s, fi, "ax", 0.0f);
+          dst.ay     = luaTblFloat(s, fi, "ay", 0.0f);
+          dst.az     = luaTblFloat(s, fi, "az", 0.0f);
+          dst.facing = luaTblFloat(s, fi, "facing", 1.0f);
+          dst.bend   = luaTblFloat(s, fi, "bend", 0.0f);
+          dst.inflate = luaTblFloat(s, fi, "inflate", 0.0f);
+          dst.perch  = luaTblFloat(s, fi, "perch", 0.0f);
+          dst.hunger = luaTblFloat(s, fi, "hunger", 0.65f);
+          dst.fright = luaTblFloat(s, fi, "fright", 0.0f);
+          dst.fleeX  = luaTblFloat(s, fi, "fleeX", dst.facing);
+          dst.fleeY  = luaTblFloat(s, fi, "fleeY", 0.0f);
+          dst.size   = luaTblFloat(s, fi, "size", 1.0f);
+          dst.phase  = luaTblFloat(s, fi, "phase", 0.0f);
+          dst.rhythm = luaTblFloat(s, fi, "rhythm", 1.0f);
+          dst.nextGoal = bw->simTime + luaTblFloat(s, fi, "nextGoal", 3.5f);
+          dst.beat   = luaTblFloat(s, fi, "beat", dst.phase);
+          dst.yaw    = luaTblFloat(s, fi, "yaw", (dst.facing < 0.0f) ? CyberCanvas::PI_F : 0.0f);
+          dst.yawRate = luaTblFloat(s, fi, "yawRate", 0.0f);
+          dst.pitch  = luaTblFloat(s, fi, "pitch", 0.0f);
+          dst.roll   = luaTblFloat(s, fi, "roll", 0.0f);
+          dst.speed  = luaTblFloat(s, fi, "speed", 15.0f);
+          dst.effort = luaTblFloat(s, fi, "effort", 0.65f);
+          dst.feedSide = luaTblFloat(s, fi, "feedSide", 1.0f);
+          dst.bell   = luaTblFloat(s, fi, "bell", 0.0f);
+          dst.trailX = luaTblFloat(s, fi, "trailX", 0.0f);
+          dst.trailZ = luaTblFloat(s, fi, "trailZ", 0.0f);
+          dst.trailStretch = luaTblFloat(s, fi, "trailStretch", 0.0f);
+          dst.hasStride = luaTblBool(s, fi, "hasStride", dst.kind == HoloBioAccel::BIO_CRAB || dst.kind == HoloBioAccel::BIO_SHRIMP);
+          dst.stride = luaTblFloat(s, fi, "stride", 0.0f);
+          dst.tailEscape = luaTblFloat(s, fi, "tailEscape", 0.0f);
+          dst.isCherry = luaTblBool(s, fi, "isCherryShrimp", false);
+          dst.hasManta = luaTblBool(s, fi, "hasManta", dst.kind == HoloBioAccel::BIO_RAY);
+          dst.entryDelay = luaTblFloat(s, fi, "entryDelay", 0.0f);
+          dst.entryTimer = luaTblFloat(s, fi, "entryTimer", 0.0f);
+          dst.entryDuration = luaTblFloat(s, fi, "entryDuration", 1.5f);
+          dst.entryDir = luaTblFloat(s, fi, "entryDir", 1.0f);
+          dst.entryStartX = luaTblFloat(s, fi, "entryStartX", -36.0f);
+          dst.entryTargetX = luaTblFloat(s, fi, "entryTargetX", 96.0f);
+          dst.entryBaseY = luaTblFloat(s, fi, "entryBaseY", 110.0f);
+          dst.entryRippled = luaTblBool(s, fi, "entryRippled", false);
+          dst.goalPlantIdx = -1;
+          lua_getfield(s, fi, "goal");
+          if (lua_istable(s, -1)) {
+            int gi = lua_gettop(s);
+            dst.goalX = luaTblFloat(s, gi, "x", dst.x);
+            dst.goalY = luaTblFloat(s, gi, "y", dst.y);
+            dst.goalZ = luaTblFloat(s, gi, "z", dst.z);
+            dst.goalPerch = luaTblBool(s, gi, "perch", false);
+            dst.goalDepthCruise = luaTblBool(s, gi, "depthCruise", false);
+            dst.goalPlantIdx = luaTblInt(s, gi, "plantIdx", -1);
+          }
+          lua_pop(s, 1);
+          if (dst.hasManta) {
+            lua_getfield(s, fi, "manta");
+            if (lua_istable(s, -1)) {
+              int mi = lua_gettop(s);
+              dst.mYaw      = luaTblFloat(s, mi, "yaw", 0.0f);
+              dst.mYawRate  = luaTblFloat(s, mi, "yawRate", 0.0f);
+              dst.mPitch    = luaTblFloat(s, mi, "pitch", -0.12f);
+              dst.mRoll     = luaTblFloat(s, mi, "roll", 0.0f);
+              dst.mZ        = luaTblFloat(s, mi, "z", dst.z);
+              dst.mSpeed    = luaTblFloat(s, mi, "speed", 24.0f);
+              dst.mPhase    = luaTblFloat(s, mi, "phase", 0.45f);
+              dst.mEffort   = luaTblFloat(s, mi, "effort", 0.81f);
+              dst.mTurnBias = luaTblFloat(s, mi, "turnBias", 0.0f);
+              dst.mCadence  = luaTblFloat(s, mi, "cadence", 2.6f);
+              dst.mTurnSide = luaTblFloat(s, mi, "turnSide", dst.facing);
+              dst.mGoalX    = luaTblFloat(s, mi, "goalX", (dst.facing < 0.0f) ? 44.0f : 276.0f);
+              dst.mGoalY    = luaTblFloat(s, mi, "goalY", dst.y);
+              dst.mGoalZ    = luaTblFloat(s, mi, "goalZ", 29.0f);
+              dst.z = dst.mZ;
+            }
+            lua_pop(s, 1);
+          }
+        }
+        lua_pop(s, 1);
+      }
+    }
+
+    if (lua_istable(s, 3)) {
+      int np = std::min((int)luaL_len(s, 3), HoloBioAccel::BioWorld::MAX_PLANTS);
+      bw->plantCount = np;
+      for (int i = 0; i < np; i++) {
+        lua_rawgeti(s, 3, i + 1);
+        if (lua_istable(s, -1)) {
+          int pi = lua_gettop(s);
+          int pk = luaTblInt(s, pi, "kind", 0);
+          uint32_t sd = (uint32_t)luaTblInt(s, pi, "seed", 17 + i * 31);
+          float px = luaTblFloat(s, pi, "x", 60.0f);
+          float py = luaTblFloat(s, pi, "y", 224.0f);
+          float prog = luaTblFloat(s, pi, "progress", 0.5f);
+          bw->plants[i] = HoloBioAccel::BioWorld::plantCreate(pk, sd, px, py, prog);
+          bw->plants[i].draw.bend = luaTblFloat(s, pi, "bend", 0.0f);
+          bw->plants[i].velocity  = luaTblFloat(s, pi, "velocity", 0.0f);
+          bw->plants[i].draw.time = bw->simTime;
+        }
+        lua_pop(s, 1);
+      }
+    }
+
+    if (lua_istable(s, 4)) {
+      int ns = std::min((int)luaL_len(s, 4), HoloBioAccel::BioWorld::MAX_STEMS);
+      bw->stemCount = ns;
+      for (int i = 0; i < ns; i++) {
+        lua_rawgeti(s, 4, i + 1);
+        if (lua_istable(s, -1)) {
+          int si = lua_gettop(s);
+          bw->scapeStems[i] = {
+            luaTblFloat(s, si, "x", 160.0f),
+            luaTblFloat(s, si, "z", 0.0f),
+            luaTblFloat(s, si, "baseY", 220.0f),
+            luaTblFloat(s, si, "height", 140.0f),
+            luaTblFloat(s, si, "curve", 0.0f),
+            luaTblFloat(s, si, "phase", 0.0f),
+            luaTblFloat(s, si, "flex", 1.0f),
+            luaTblFloat(s, si, "bend", 0.0f),
+            luaTblFloat(s, si, "velocity", 0.0f),
+            luaTblInt(s, si, "nodes", 2)
+          };
+        }
+        lua_pop(s, 1);
+      }
+    }
+
+    if (lua_istable(s, 5)) {
+      int nc = std::min((int)luaL_len(s, 5), HoloBioAccel::BioWorld::MAX_CARPET);
+      bw->carpetCount = nc;
+      for (int i = 0; i < nc; i++) {
+        lua_rawgeti(s, 5, i + 1);
+        if (lua_istable(s, -1)) {
+          int ci = lua_gettop(s);
+          bw->scapeCarpet[i] = {
+            luaTblFloat(s, ci, "x", 160.0f),
+            luaTblFloat(s, ci, "z", 18.0f),
+            luaTblFloat(s, ci, "baseY", 222.0f),
+            luaTblFloat(s, ci, "height", 12.0f),
+            luaTblFloat(s, ci, "spread", 20.0f),
+            luaTblFloat(s, ci, "phase", 0.0f),
+            luaTblFloat(s, ci, "bend", 0.0f),
+            luaTblInt(s, ci, "blades", 7)
+          };
+        }
+        lua_pop(s, 1);
+      }
+    }
+
+    if (lua_istable(s, 6)) {
+      int nm = std::min((int)luaL_len(s, 6), HoloBioAccel::BioWorld::MAX_MOSS);
+      int outM = 0;
+      for (int i = 0; i < nm; i++) {
+        lua_rawgeti(s, 6, i + 1);
+        if (lua_istable(s, -1)) {
+          int mi = lua_gettop(s);
+          float rx = luaTblFloat(s, mi, "rx", 0.0f);
+          if (rx > 0.1f) {
+            bw->scapeMossPads[outM++] = {
+              luaTblFloat(s, mi, "x", 160.0f),
+              luaTblFloat(s, mi, "y", 218.0f),
+              luaTblFloat(s, mi, "z", 0.0f),
+              rx,
+              luaTblFloat(s, mi, "ry", 4.0f),
+              luaTblFloat(s, mi, "rz", 4.0f)
+            };
+          }
+        }
+        lua_pop(s, 1);
+      }
+      bw->mossCount = outM;
+    }
+
+    if (lua_istable(s, 7)) {
+      int nm = std::min((int)luaL_len(s, 7), HoloBioAccel::BioWorld::MAX_MOTES);
+      bw->moteCount = nm;
+      for (int i = 0; i < nm; i++) {
+        lua_rawgeti(s, 7, i + 1);
+        if (lua_istable(s, -1)) {
+          int mi = lua_gettop(s);
+          bw->motes[i] = {
+            luaTblFloat(s, mi, "x", 160.0f),
+            luaTblFloat(s, mi, "y", 120.0f),
+            luaTblFloat(s, mi, "z", 0.0f),
+            luaTblFloat(s, mi, "speed", 4.0f),
+            luaTblFloat(s, mi, "phase", 0.0f)
+          };
+        }
+        lua_pop(s, 1);
+      }
+    }
+
+    if (bw->tankMode == 1) bw->burstPearls(12);
+    return 0;
+  }
+
+  static int l_holo_aquaPull(lua_State* s) {
+    // holo.aquaPull(fishTbl [, plantsTbl]) -> syncs live C++ fish/plants state back to Lua slot tables
+    LuaAppScene* sc = fromLua(s);
+    if (!sc || !sc->bioWorld) return 0;
+    const auto* bw = sc->bioWorld;
+
+    if (lua_istable(s, 1)) {
+      int oldLen = (int)luaL_len(s, 1);
+      for (int i = 0; i < bw->fishCount; i++) {
+        const auto& src = bw->fish[i];
+        lua_rawgeti(s, 1, i + 1);
+        if (!lua_istable(s, -1)) {
+          lua_pop(s, 1);
+          lua_createtable(s, 0, 24);
+          lua_pushvalue(s, -1);
+          lua_rawseti(s, 1, i + 1);
+        }
+        int fi = lua_gettop(s);
+        lua_pushinteger(s, (lua_Integer)src.id); lua_setfield(s, fi, "id");
+        lua_pushinteger(s, src.kind);            lua_setfield(s, fi, "kind");
+        lua_pushnumber(s, src.x);                lua_setfield(s, fi, "x");
+        lua_pushnumber(s, src.y);                lua_setfield(s, fi, "y");
+        lua_pushnumber(s, src.z);                lua_setfield(s, fi, "z");
+        lua_pushnumber(s, src.vx);               lua_setfield(s, fi, "vx");
+        lua_pushnumber(s, src.vy);               lua_setfield(s, fi, "vy");
+        lua_pushnumber(s, src.vz);               lua_setfield(s, fi, "vz");
+        lua_pushnumber(s, src.facing);           lua_setfield(s, fi, "facing");
+        lua_pushnumber(s, src.size);             lua_setfield(s, fi, "size");
+        lua_pushnumber(s, src.phase);            lua_setfield(s, fi, "phase");
+        lua_pushnumber(s, src.rhythm);           lua_setfield(s, fi, "rhythm");
+        lua_pushnumber(s, src.beat);             lua_setfield(s, fi, "beat");
+        lua_pushnumber(s, src.yaw);              lua_setfield(s, fi, "yaw");
+        lua_pushnumber(s, src.pitch);            lua_setfield(s, fi, "pitch");
+        lua_pushnumber(s, src.roll);             lua_setfield(s, fi, "roll");
+        lua_pushnumber(s, src.speed);            lua_setfield(s, fi, "speed");
+        lua_pushnumber(s, src.effort);           lua_setfield(s, fi, "effort");
+        lua_pushboolean(s, src.isCherry ? 1 : 0); lua_setfield(s, fi, "isCherryShrimp");
+        lua_pushboolean(s, src.hasManta ? 1 : 0); lua_setfield(s, fi, "hasManta");
+
+        lua_getfield(s, fi, "goal");
+        if (!lua_istable(s, -1)) {
+          lua_pop(s, 1);
+          lua_createtable(s, 0, 6);
+          lua_pushvalue(s, -1);
+          lua_setfield(s, fi, "goal");
+        }
+        int gi = lua_gettop(s);
+        lua_pushnumber(s, src.goalX); lua_setfield(s, gi, "x");
+        lua_pushnumber(s, src.goalY); lua_setfield(s, gi, "y");
+        lua_pushnumber(s, src.goalZ); lua_setfield(s, gi, "z");
+        lua_pushinteger(s, src.goalPlantIdx); lua_setfield(s, gi, "plantIdx");
+        lua_pop(s, 1);
+
+        if (src.hasManta) {
+          lua_getfield(s, fi, "manta");
+          if (!lua_istable(s, -1)) {
+            lua_pop(s, 1);
+            lua_createtable(s, 0, 14);
+            lua_pushvalue(s, -1);
+            lua_setfield(s, fi, "manta");
+          }
+          int mi = lua_gettop(s);
+          lua_pushnumber(s, src.mYaw);      lua_setfield(s, mi, "yaw");
+          lua_pushnumber(s, src.mPitch);    lua_setfield(s, mi, "pitch");
+          lua_pushnumber(s, src.mRoll);     lua_setfield(s, mi, "roll");
+          lua_pushnumber(s, src.mZ);        lua_setfield(s, mi, "z");
+          lua_pushnumber(s, src.mSpeed);    lua_setfield(s, mi, "speed");
+          lua_pushnumber(s, src.mPhase);    lua_setfield(s, mi, "phase");
+          lua_pushnumber(s, src.mEffort);   lua_setfield(s, mi, "effort");
+          lua_pushnumber(s, src.mTurnBias); lua_setfield(s, mi, "turnBias");
+          lua_pushnumber(s, src.mCadence);  lua_setfield(s, mi, "cadence");
+          lua_pushnumber(s, src.mTurnSide); lua_setfield(s, mi, "turnSide");
+          lua_pushnumber(s, src.mGoalX);    lua_setfield(s, mi, "goalX");
+          lua_pushnumber(s, src.mGoalY);    lua_setfield(s, mi, "goalY");
+          lua_pushnumber(s, src.mGoalZ);    lua_setfield(s, mi, "goalZ");
+          lua_pop(s, 1);
+        }
+        lua_pop(s, 1);
+      }
+      for (int i = bw->fishCount + 1; i <= oldLen; i++) {
+        lua_pushnil(s);
+        lua_rawseti(s, 1, i);
+      }
+    }
+
+    if (lua_istable(s, 2) && bw->tankMode == 0) {
+      int oldLen = (int)luaL_len(s, 2);
+      for (int i = 0; i < bw->plantCount; i++) {
+        const auto& src = bw->plants[i];
+        lua_rawgeti(s, 2, i + 1);
+        if (!lua_istable(s, -1)) {
+          lua_pop(s, 1);
+          lua_createtable(s, 0, 8);
+          lua_pushvalue(s, -1);
+          lua_rawseti(s, 2, i + 1);
+        }
+        int pi = lua_gettop(s);
+        lua_pushinteger(s, src.draw.kind);       lua_setfield(s, pi, "kind");
+        lua_pushinteger(s, (lua_Integer)src.seed); lua_setfield(s, pi, "seed");
+        lua_pushnumber(s, src.draw.x);           lua_setfield(s, pi, "x");
+        lua_pushnumber(s, src.draw.y);           lua_setfield(s, pi, "y");
+        lua_pushnumber(s, src.progress);         lua_setfield(s, pi, "progress");
+        lua_pushnumber(s, src.draw.bend);        lua_setfield(s, pi, "bend");
+        lua_pushnumber(s, src.velocity);         lua_setfield(s, pi, "velocity");
+        lua_pop(s, 1);
+      }
+      for (int i = bw->plantCount + 1; i <= oldLen; i++) {
+        lua_pushnil(s);
+        lua_rawseti(s, 2, i);
+      }
+    }
+    return 0;
+  }
+
+  static int l_holo_aquaStep(lua_State* s) {
+    // cue = holo.aquaStep(dt [, rollDeg, pitchDeg, energy])
+    LuaAppScene* sc = fromLua(s);
+    if (!sc || !sc->bioWorld) { lua_pushnil(s); return 1; }
+    float dt = (float)luaL_optnumber(s, 1, 0.0167);
+    float roll = (float)luaL_optnumber(s, 2, 0.0);
+    float pitch = (float)luaL_optnumber(s, 3, 0.0);
+    float energy = (float)luaL_optnumber(s, 4, 0.0);
+    const char* cue = sc->bioWorld->stepWorld(dt, roll, pitch, energy);
+    if (cue && *cue) lua_pushstring(s, cue);
+    else lua_pushnil(s);
+    return 1;
+  }
+
+  static int l_holo_aquaRender(lua_State* s) {
+    // holo.aquaRender([camCx, mirrorBool])
+    LuaAppScene* sc = fromLua(s);
+    if (!sc || !sc->curCtx || !sc->bioWorld) return 0;
+    float camCx = (float)luaL_optnumber(s, 1, 160.0);
+    bool mirror = lua_toboolean(s, 2) != 0;
+    sc->bioWorld->renderWorld(*sc->curCtx, camCx, mirror);
+    return 0;
+  }
+
+  static int l_holo_aquaAct(lua_State* s) {
+    // cue = holo.aquaAct(cmd [, arg1])
+    LuaAppScene* sc = fromLua(s);
+    if (!sc || !sc->bioWorld) { lua_pushnil(s); return 1; }
+    auto* bw = sc->bioWorld;
+    const char* cmd = luaL_checkstring(s, 1);
+    float arg1 = (float)luaL_optnumber(s, 2, -1.0);
+    const char* cue = nullptr;
+    if (strcmp(cmd, "primary") == 0) {
+      cue = bw->actPrimary();
+    } else if (strcmp(cmd, "secondary") == 0) {
+      bw->actSecondary();
+    } else if (strcmp(cmd, "knock") == 0) {
+      cue = bw->actKnock();
+    } else if (strcmp(cmd, "feed") == 0) {
+      bw->toolMode = HoloBioAccel::BioWorld::T_FEED;
+      bw->feed(arg1, 26.0f, 6);
+      cue = "feed";
+    } else if (strcmp(cmd, "scare") == 0) {
+      bw->actSecondary();
+      cue = "knock";
+    } else if (strcmp(cmd, "cast") == 0) {
+      bw->toolMode = HoloBioAccel::BioWorld::T_ROD;
+      bw->castLine(arg1, -1.0f);
+      cue = "cast";
+    } else if (strcmp(cmd, "reel") == 0) {
+      bool ok = bw->reelLine();
+      bw->toolMode = HoloBioAccel::BioWorld::T_FEED;
+      cue = ok ? "catch" : "reel";
+    } else if (strcmp(cmd, "release") == 0) {
+      bw->releaseHand();
+    } else if (strcmp(cmd, "cancel") == 0) {
+      bw->cancelLine();
+      bw->hideHand();
+    }
+    if (cue && *cue) lua_pushstring(s, cue);
+    else lua_pushnil(s);
+    return 1;
+  }
+
+  static int l_holo_aquaBusy(lua_State* s) {
+    LuaAppScene* sc = fromLua(s);
+    lua_pushboolean(s, (sc && sc->bioWorld && sc->bioWorld->isBusy()) ? 1 : 0);
+    return 1;
+  }
+
+  static void traceProjBSpline(CyberCanvas::Canvas2D& ctx, const Holo3D::ProjPt* pts, uint32_t n, bool closed) {
+    if (!pts || n == 0) return;
+    if (n == 1) { ctx.moveTo(pts[0].x, pts[0].y); return; }
+    if (closed) {
+      ctx.moveTo((pts[n - 1].x + pts[0].x) * 0.5f, (pts[n - 1].y + pts[0].y) * 0.5f);
+      for (uint32_t i = 0; i < n; i++) {
+        const auto& a = pts[i];
+        const auto& b = pts[(i + 1) % n];
+        ctx.quadraticCurveTo(a.x, a.y, (a.x + b.x) * 0.5f, (a.y + b.y) * 0.5f);
+      }
+      ctx.closePath();
+    } else {
+      ctx.moveTo(pts[0].x, pts[0].y);
+      for (uint32_t i = 1; i + 1 < n; i++) {
+        const auto& a = pts[i];
+        const auto& b = pts[i + 1];
+        ctx.quadraticCurveTo(a.x, a.y, (a.x + b.x) * 0.5f, (a.y + b.y) * 0.5f);
+      }
+      ctx.lineTo(pts[n - 1].x, pts[n - 1].y);
+    }
+  }
+
+  static int l_holo_catmull(lua_State* s) {
+    // holo.catmull(pointsTable [, subdivs, closed]) -> flat {x,y,z,...}
+    std::vector<Holo3D::Vec3> ctrl;
+    if (!parseVec3Table(s, 1, ctrl, 64) || ctrl.size() < 2) {
+      lua_createtable(s, 0, 0);
+      return 1;
+    }
+    int subdivs = constrain((int)luaL_optinteger(s, 2, 6), 1, 24);
+    bool closed = lua_toboolean(s, 3) != 0;
+    int n = (int)ctrl.size();
+    int segCount = closed ? n : (n - 1);
+    int totalPts = closed ? (segCount * subdivs) : (segCount * subdivs + 1);
+    lua_createtable(s, totalPts * 3, 0);
+    int outIdx = 1;
+    auto getPt = [&](int i) -> const Holo3D::Vec3& {
+      if (closed) return ctrl[(i % n + n) % n];
+      return ctrl[constrain(i, 0, n - 1)];
+    };
+    for (int seg = 0; seg < segCount; seg++) {
+      const auto& p0 = getPt(seg - 1);
+      const auto& p1 = getPt(seg);
+      const auto& p2 = getPt(seg + 1);
+      const auto& p3 = getPt(seg + 2);
+      int steps = (!closed && seg == segCount - 1) ? subdivs : (subdivs - 1);
+      for (int st = 0; st <= steps; st++) {
+        float t = (float)st / (float)subdivs;
+        float t2 = t * t, t3 = t2 * t;
+        for (int c = 0; c < 3; c++) {
+          float v = 0.5f * ((2.0f * p1[c]) +
+                            (-p0[c] + p2[c]) * t +
+                            (2.0f * p0[c] - 5.0f * p1[c] + 4.0f * p2[c] - p3[c]) * t2 +
+                            (-p0[c] + 3.0f * p1[c] - 3.0f * p2[c] + p3[c]) * t3);
+          lua_pushnumber(s, v);
+          lua_rawseti(s, -2, outIdx++);
+        }
+      }
+    }
+    return 1;
+  }
+
+  static int l_holo_polyline3d(lua_State* s) {
+    // holo.polyline3d(pointsTable, css [, lw, alpha, closed, depthBias])
+    LuaAppScene* sc = fromLua(s);
+    if (!sc) return 0;
+    std::vector<Holo3D::Vec3> pts3;
+    if (!parseVec3Table(s, 1, pts3, 128) || pts3.size() < 2) return 0;
+    const char* css = sc->internColor(luaL_optstring(s, 2, sc->curCss));
+    float lw = fmaxf(0.35f, (float)luaL_optnumber(s, 3, 1.15));
+    float al = constrain((float)luaL_optnumber(s, 4, 0.86), 0.0f, 1.0f);
+    bool closed = lua_toboolean(s, 5) != 0;
+    float dBias = (float)luaL_optnumber(s, 6, 0.0);
+
+    uint32_t poolOff = (uint32_t)sc->drawQueue.ptPool.size();
+    uint32_t ptCount = (uint32_t)pts3.size();
+    float sumD = 0.0f;
+    for (const auto& v : pts3) {
+      Holo3D::ProjPt pt = sc->curCam.project(v[0], v[1], v[2]);
+      sc->drawQueue.ptPool.push_back(pt);
+      sumD += pt.d;
+    }
+    sc->drawQueue.push(sumD / (float)ptCount + dBias, [sc, poolOff, ptCount, css, lw, al, closed](CyberCanvas::Canvas2D& c) {
+      const Holo3D::ProjPt* arr = sc->drawQueue.ptPool.data() + poolOff;
+      Holo3D::glow(c, CyberCanvas::Color::fromCss(css), lw, al, [&](CyberCanvas::Canvas2D& p) {
+        Holo3D::traceSlice(p, arr, ptCount, closed);
+      });
+    });
+    return 0;
+  }
+
+  static int l_holo_bspline3d(lua_State* s) {
+    // holo.bspline3d(pointsTable, edgeCss [, closed, fillCss, lw, alpha, depthBias])
+    LuaAppScene* sc = fromLua(s);
+    if (!sc) return 0;
+    std::vector<Holo3D::Vec3> pts3;
+    if (!parseVec3Table(s, 1, pts3, 96) || pts3.size() < 2) return 0;
+    const char* edgeCss = sc->internColor(luaL_optstring(s, 2, sc->curCss));
+    bool closed = lua_toboolean(s, 3) != 0;
+    const char* rawFill = lua_isnoneornil(s, 4) ? nullptr : lua_tostring(s, 4);
+    const char* fillCss = (rawFill && *rawFill) ? sc->internColor(rawFill) : nullptr;
+    float lw = fmaxf(0.35f, (float)luaL_optnumber(s, 5, 1.05));
+    float al = constrain((float)luaL_optnumber(s, 6, 0.88), 0.0f, 1.0f);
+    float dBias = (float)luaL_optnumber(s, 7, 0.0);
+
+    uint32_t poolOff = (uint32_t)sc->drawQueue.ptPool.size();
+    uint32_t ptCount = (uint32_t)pts3.size();
+    float sumD = 0.0f;
+    for (const auto& v : pts3) {
+      Holo3D::ProjPt pt = sc->curCam.project(v[0], v[1], v[2]);
+      sc->drawQueue.ptPool.push_back(pt);
+      sumD += pt.d;
+    }
+    sc->drawQueue.push(sumD / (float)ptCount + dBias, [sc, poolOff, ptCount, edgeCss, fillCss, closed, lw, al](CyberCanvas::Canvas2D& c) {
+      const Holo3D::ProjPt* arr = sc->drawQueue.ptPool.data() + poolOff;
+      if (fillCss && ptCount >= 3) {
+        float prevA = c.globalAlpha;
+        c.beginPath();
+        traceProjBSpline(c, arr, ptCount, true);
+        c.fillStyle = fillCss;
+        c.globalAlpha = prevA * al * 0.90f;
+        c.fill();
+        c.globalAlpha = prevA;
+      }
+      Holo3D::glow(c, CyberCanvas::Color::fromCss(edgeCss), lw, al, [&](CyberCanvas::Canvas2D& p) {
+        traceProjBSpline(p, arr, ptCount, closed);
+      });
+    });
+    return 0;
+  }
+
+  static int l_holo_dots3d(lua_State* s) {
+    // holo.dots3d(flatPointsTable, css [, baseRadius, alpha, stride, depthBias])
+    // C++ -O3 批量投影上百颗 3D 发光星云/雨雪/气泡粒子，消除 Lua 逐点函数调用开销
+    LuaAppScene* sc = fromLua(s);
+    if (!sc || !lua_istable(s, 1)) return 0;
+    const char* css = sc->internColor(luaL_optstring(s, 2, sc->curCss));
+    float baseR = fmaxf(0.4f, (float)luaL_optnumber(s, 3, 2.0));
+    float al = constrain((float)luaL_optnumber(s, 4, 0.90), 0.0f, 1.0f);
+    int stride = constrain((int)luaL_optinteger(s, 5, 3), 3, 6);
+    float dBias = (float)luaL_optnumber(s, 6, 0.0);
+
+    int rawLen = (int)luaL_len(s, 1);
+    int cnt = min(rawLen / stride, 512);
+    for (int i = 0; i < cnt; i++) {
+      int base = i * stride;
+      lua_rawgeti(s, 1, base + 1);
+      lua_rawgeti(s, 1, base + 2);
+      lua_rawgeti(s, 1, base + 3);
+      float x = (float)lua_tonumber(s, -3);
+      float y = (float)lua_tonumber(s, -2);
+      float z = (float)lua_tonumber(s, -1);
+      lua_pop(s, 3);
+      float r = baseR;
+      if (stride >= 4) {
+        lua_rawgeti(s, 1, base + 4);
+        if (lua_isnumber(s, -1)) r = fmaxf(0.35f, (float)lua_tonumber(s, -1));
+        lua_pop(s, 1);
+      }
+      Holo3D::ProjPt pt = sc->curCam.project(x, y, z);
+      if (pt.x < -16.0f || pt.x > LCD_W + 16.0f || pt.y < -16.0f || pt.y > LCD_H + 16.0f) continue;
+      float sr = fmaxf(0.45f, r * pt.scale);
+      sc->drawQueue.push(pt.d + dBias, [pt, sr, css, al](CyberCanvas::Canvas2D& c) {
+        float prevA = c.globalAlpha;
+        c.beginPath(); c.arc(pt.x, pt.y, sr * 2.1f, 0.0f, CyberCanvas::TAU);
+        c.fillStyle = css; c.globalAlpha = al * 0.24f; c.fill();
+        c.beginPath(); c.arc(pt.x, pt.y, sr, 0.0f, CyberCanvas::TAU);
+        c.fillStyle = css; c.globalAlpha = al; c.fill();
+        if (sr >= 1.5f) {
+          c.beginPath(); c.arc(pt.x, pt.y, sr * 0.42f, 0.0f, CyberCanvas::TAU);
+          c.fillStyle = "#ffffff"; c.globalAlpha = al * 0.76f; c.fill();
+        }
+        c.globalAlpha = prevA;
+      });
+    }
+    return 0;
+  }
+
+  static int l_holo_particles3d(lua_State* s) {
+    // holo.particles3d(listTable, dt [, gravityY, drag, defaultCss, baseRadius, alpha]) -> aliveCount
+    // 单次 C++ -O3 完成粒子阵列物理步进、死亡紧凑回收与 3D 深度发光队列入队（烟花/风洞/雪景零卡顿）
+    LuaAppScene* sc = fromLua(s);
+    if (!sc || !lua_istable(s, 1)) { lua_pushinteger(s, 0); return 1; }
+    float dt = constrain((float)luaL_optnumber(s, 2, 0.0), 0.0f, 0.2f);
+    float gravY = (float)luaL_optnumber(s, 3, 0.0);
+    float drag = constrain((float)luaL_optnumber(s, 4, 0.0), 0.0f, 20.0f);
+    const char* defCss = sc->internColor(luaL_optstring(s, 5, sc->curCss));
+    float baseR = fmaxf(0.4f, (float)luaL_optnumber(s, 6, 2.0));
+    float baseA = constrain((float)luaL_optnumber(s, 7, 0.92), 0.0f, 1.0f);
+    float damp = (dt > 0.0f && drag > 0.0f) ? expf(-drag * dt) : 1.0f;
+
+    int n = min((int)luaL_len(s, 1), 384);
+    int writeIdx = 0;
+    for (int i = 1; i <= n; i++) {
+      lua_rawgeti(s, 1, i);
+      if (!lua_istable(s, -1)) { lua_pop(s, 1); continue; }
+      auto getNum = [&](const char* k, float defV) -> float {
+        lua_getfield(s, -1, k);
+        float v = lua_isnumber(s, -1) ? (float)lua_tonumber(s, -1) : defV;
+        lua_pop(s, 1);
+        return v;
+      };
+      float life = getNum("life", 1.0f);
+      float maxL = fmaxf(0.01f, getNum("maxLife", 1.0f));
+      float x = getNum("x", 0.0f), y = getNum("y", 0.0f), z = getNum("z", 0.0f);
+      if (dt > 0.0f) {
+        life -= dt;
+        if (life <= 0.0f) { lua_pop(s, 1); continue; }
+        float vx = getNum("vx", 0.0f) * damp;
+        float vy = (getNum("vy", 0.0f) + gravY * dt) * damp;
+        float vz = getNum("vz", 0.0f) * damp;
+        x += vx * dt; y += vy * dt; z += vz * dt;
+        lua_pushnumber(s, x);    lua_setfield(s, -2, "x");
+        lua_pushnumber(s, y);    lua_setfield(s, -2, "y");
+        lua_pushnumber(s, z);    lua_setfield(s, -2, "z");
+        lua_pushnumber(s, vx);   lua_setfield(s, -2, "vx");
+        lua_pushnumber(s, vy);   lua_setfield(s, -2, "vy");
+        lua_pushnumber(s, vz);   lua_setfield(s, -2, "vz");
+        lua_pushnumber(s, life); lua_setfield(s, -2, "life");
+      } else if (life <= 0.0f) {
+        lua_pop(s, 1);
+        continue;
+      }
+
+      if (sc->curCtx) {
+        float r = fmaxf(0.35f, getNum("r", baseR));
+        lua_getfield(s, -1, "col");
+        const char* pCol = lua_isstring(s, -1) ? sc->internColor(lua_tostring(s, -1)) : defCss;
+        lua_pop(s, 1);
+        float lifeFrac = constrain(life / maxL, 0.0f, 1.0f);
+        float al = baseA * lifeFrac;
+        Holo3D::ProjPt pt = sc->curCam.project(x, y, z);
+        if (al > 0.01f && pt.x >= -16.0f && pt.x <= LCD_W + 16.0f && pt.y >= -16.0f && pt.y <= LCD_H + 16.0f) {
+          float sr = fmaxf(0.45f, r * pt.scale);
+          sc->drawQueue.push(pt.d, [pt, sr, pCol, al](CyberCanvas::Canvas2D& c) {
+            float prevA = c.globalAlpha;
+            c.beginPath(); c.arc(pt.x, pt.y, sr * 2.1f, 0.0f, CyberCanvas::TAU);
+            c.fillStyle = pCol; c.globalAlpha = al * 0.24f; c.fill();
+            c.beginPath(); c.arc(pt.x, pt.y, sr, 0.0f, CyberCanvas::TAU);
+            c.fillStyle = pCol; c.globalAlpha = al; c.fill();
+            if (sr >= 1.5f) {
+              c.beginPath(); c.arc(pt.x, pt.y, sr * 0.42f, 0.0f, CyberCanvas::TAU);
+              c.fillStyle = "#ffffff"; c.globalAlpha = al * 0.76f; c.fill();
+            }
+            c.globalAlpha = prevA;
+          });
+        }
+      }
+
+      writeIdx++;
+      if (writeIdx != i) {
+        lua_rawseti(s, 1, writeIdx);
+      } else {
+        lua_pop(s, 1);
+      }
+    }
+    for (int k = writeIdx + 1; k <= n; k++) {
+      lua_pushnil(s);
+      lua_rawseti(s, 1, k);
+    }
+    lua_pushinteger(s, writeIdx);
+    return 1;
+  }
+
+  static int l_holo_quatRotate(lua_State* s) {
+    // holo.quatRotate(qw, qx, qy, qz, x, y, z) -> rx, ry, rz
+    float qw = (float)luaL_checknumber(s, 1);
+    float qx = (float)luaL_checknumber(s, 2);
+    float qy = (float)luaL_checknumber(s, 3);
+    float qz = (float)luaL_checknumber(s, 4);
+    float vx = (float)luaL_checknumber(s, 5);
+    float vy = (float)luaL_checknumber(s, 6);
+    float vz = (float)luaL_checknumber(s, 7);
+    float tx = 2.0f * (qy * vz - qz * vy);
+    float ty = 2.0f * (qz * vx - qx * vz);
+    float tz = 2.0f * (qx * vy - qy * vx);
+    lua_pushnumber(s, vx + qw * tx + (qy * tz - qz * ty));
+    lua_pushnumber(s, vy + qw * ty + (qz * tx - qx * tz));
+    lua_pushnumber(s, vz + qw * tz + (qx * ty - qy * tx));
+    return 3;
+  }
+
   // ===== 音效与实时合成器绑定 (sfx.*) =====
   static int l_sfx_play(lua_State* s) {
     LuaAppScene* sc = fromLua(s);
@@ -1174,7 +3281,7 @@ struct LuaAppScene {
     return 0;
   }
 
-  // ===== 掉电键值记忆绑定 (kv.*) =====
+  // ===== 掉电键值记忆绑定 (kv.*，64 槽位 x 256B) =====
   static int l_kv_get(lua_State* s) {
     LuaAppScene* sc = fromLua(s);
     const char* key = luaL_checkstring(s, 1);
@@ -1227,12 +3334,43 @@ struct LuaAppScene {
     lua_pop(s, 1);
     return 0;
   }
+  static int l_kv_del(lua_State* s) {
+    LuaAppScene* sc = fromLua(s);
+    const char* key = luaL_checkstring(s, 1);
+    if (!sc || !key) return 0;
+    for (int i = 0; i < sc->kvCount; i++) {
+      if (strcmp(sc->kvEntries[i].key, key) == 0) {
+        for (int j = i; j + 1 < sc->kvCount; j++) sc->kvEntries[j] = sc->kvEntries[j + 1];
+        sc->kvCount--;
+        sc->kvDirty = true;
+        break;
+      }
+    }
+    return 0;
+  }
+  static int l_kv_clear(lua_State* s) {
+    LuaAppScene* sc = fromLua(s);
+    if (sc && sc->kvCount > 0) {
+      sc->kvCount = 0;
+      sc->kvDirty = true;
+    }
+    return 0;
+  }
+  static int l_kv_keys(lua_State* s) {
+    LuaAppScene* sc = fromLua(s);
+    int n = sc ? sc->kvCount : 0;
+    lua_createtable(s, n, 0);
+    for (int i = 0; i < n; i++) {
+      lua_pushstring(s, sc->kvEntries[i].key);
+      lua_rawseti(s, -2, i + 1);
+    }
+    return 1;
+  }
 
-  // ===== 异步非阻塞联网与 JSON 解析绑定 (net.*) =====
-  static int l_net_http_get(lua_State* s) {
-    // local body, status, loading = net.http_get(url [, ttlSec])
-    const char* url = luaL_checkstring(s, 1);
-    uint32_t ttlMs = (uint32_t)constrain((int)luaL_optinteger(s, 2, 60), 5, 86400) * 1000u;
+  // ===== 异步非阻塞联网 GET/POST 与 JSON 解析绑定 (net.*) =====
+  static int doAsyncHttpRequest(lua_State* s, bool isPost, const char* url,
+                                const char* reqBody, size_t reqLen,
+                                const char* contentType, uint32_t ttlMs) {
     if (!url || (strncmp(url, "http://", 7) != 0 && strncmp(url, "https://", 8) != 0) || strlen(url) >= 224) {
       lua_pushnil(s);
       lua_pushinteger(s, -1);
@@ -1246,29 +3384,60 @@ struct LuaAppScene {
       return 3;
     }
 
+    char keyBuf[256];
+    if (!isPost) {
+      snprintf(keyBuf, sizeof(keyBuf), "G|%s", url);
+    } else {
+      uint32_t h = 2166136261u;
+      for (size_t i = 0; i < reqLen; i++) { h ^= (uint8_t)reqBody[i]; h *= 16777619u; }
+      if (contentType) {
+        for (const char* p = contentType; *p; p++) { h ^= (uint8_t)*p; h *= 16777619u; }
+      }
+      snprintf(keyBuf, sizeof(keyBuf), "P|%08lx|%s", (unsigned long)h, url);
+    }
+
     int matchIdx = -1;
     uint32_t nowMs = millis();
     bool needFetch = false;
     bool isHttps = (strncmp(url, "https://", 8) == 0);
+    size_t clampedReqLen = min(reqLen, LUA_HTTP_MAX_REQ);
+    char* newReqBuf = nullptr;
+    if (isPost && clampedReqLen > 0) {
+      newReqBuf = (char*)ps_malloc(clampedReqLen + 1);
+      if (newReqBuf) {
+        memcpy(newReqBuf, reqBody, clampedReqLen);
+        newReqBuf[clampedReqLen] = '\0';
+      }
+    }
+    char* oldReqToFree = nullptr;
 
     taskENTER_CRITICAL(&g_luaHttpMux);
     for (int i = 0; i < LUA_HTTP_CACHE_SLOTS; i++) {
-      if (strcmp(g_luaHttpSlots[i].url, url) == 0) { matchIdx = i; break; }
+      if (strcmp(g_luaHttpSlots[i].cacheKey, keyBuf) == 0) { matchIdx = i; break; }
     }
     if (matchIdx < 0) {
       int bestIdx = -1;
       uint32_t bestAge = 0;
       for (int i = 0; i < LUA_HTTP_CACHE_SLOTS; i++) {
         if (g_luaHttpSlots[i].inFlight) continue;
-        if (!g_luaHttpSlots[i].url[0]) { bestIdx = i; break; }
+        if (!g_luaHttpSlots[i].cacheKey[0]) { bestIdx = i; break; }
         uint32_t age = nowMs - g_luaHttpSlots[i].fetchedMs;
         if (bestIdx < 0 || age > bestAge) { bestIdx = i; bestAge = age; }
       }
       if (bestIdx >= 0) {
         matchIdx = bestIdx;
         LuaHttpCacheSlot& slot = g_luaHttpSlots[matchIdx];
+        strncpy(slot.cacheKey, keyBuf, sizeof(slot.cacheKey) - 1);
+        slot.cacheKey[sizeof(slot.cacheKey) - 1] = '\0';
         strncpy(slot.url, url, sizeof(slot.url) - 1);
         slot.url[sizeof(slot.url) - 1] = '\0';
+        slot.isPost = isPost;
+        strncpy(slot.contentType, contentType ? contentType : "", sizeof(slot.contentType) - 1);
+        slot.contentType[sizeof(slot.contentType) - 1] = '\0';
+        oldReqToFree = slot.reqBody;
+        slot.reqBody = newReqBuf;
+        slot.reqBodyLen = newReqBuf ? (uint32_t)clampedReqLen : 0u;
+        newReqBuf = nullptr;
         slot.ready = false;
         slot.status = 0;
         slot.bodyLen = 0;
@@ -1287,9 +3456,26 @@ struct LuaAppScene {
       inFlightNow = slot.inFlight;
       if (!slot.inFlight && (!slot.ready || (nowMs - slot.fetchedMs) >= ttlMs)) {
         needFetch = true;
+        if (isPost) {
+          slot.isPost = true;
+          strncpy(slot.contentType, contentType ? contentType : "", sizeof(slot.contentType) - 1);
+          slot.contentType[sizeof(slot.contentType) - 1] = '\0';
+          if (newReqBuf) {
+            if (!oldReqToFree) oldReqToFree = slot.reqBody;
+            slot.reqBody = newReqBuf;
+            slot.reqBodyLen = (uint32_t)clampedReqLen;
+            newReqBuf = nullptr;
+          } else if (clampedReqLen == 0) {
+            if (!oldReqToFree) oldReqToFree = slot.reqBody;
+            slot.reqBody = nullptr;
+            slot.reqBodyLen = 0;
+          }
+        }
       }
     }
     taskEXIT_CRITICAL(&g_luaHttpMux);
+    if (oldReqToFree) free(oldReqToFree);
+    if (newReqBuf) free(newReqBuf);
 
     // 若当前已有缓存且可能被后台任务更新，先快照一份到 PSRAM 再压入 Lua，做到双核零竞争
     char* snap = nullptr;
@@ -1349,6 +3535,23 @@ struct LuaAppScene {
     lua_pushinteger(s, cachedStatus);
     lua_pushboolean(s, inFlightNow ? 1 : 0);
     return 3;
+  }
+
+  static int l_net_http_get(lua_State* s) {
+    // local body, status, loading = net.http_get(url [, ttlSec])
+    const char* url = luaL_checkstring(s, 1);
+    uint32_t ttlMs = (uint32_t)constrain((int)luaL_optinteger(s, 2, 60), 2, 86400) * 1000u;
+    return doAsyncHttpRequest(s, false, url, nullptr, 0, nullptr, ttlMs);
+  }
+
+  static int l_net_http_post(lua_State* s) {
+    // local body, status, loading = net.http_post(url, reqBody [, contentType, ttlSec])
+    const char* url = luaL_checkstring(s, 1);
+    size_t bodyLen = 0;
+    const char* body = luaL_optlstring(s, 2, "", &bodyLen);
+    const char* ct = luaL_optstring(s, 3, "application/json; charset=utf-8");
+    uint32_t ttlMs = (uint32_t)constrain((int)luaL_optinteger(s, 4, 15), 1, 86400) * 1000u;
+    return doAsyncHttpRequest(s, true, url, body, bodyLen, ct, ttlMs);
   }
 
   static int l_net_json_get(lua_State* s) {
@@ -1474,28 +3677,276 @@ struct LuaAppScene {
     return 1;
   }
 
+  // ===== 系统资源与网页双向数据总线绑定 (sys.*：相册 / 待办 / 实时歌词 / 主机状态 / 帧预算) =====
+  static int readSysTodoDisk(String lines[], bool dones[], int maxN = 16) {
+    int n = 0;
+    if (!ffat_ready || !FFat.exists("/todo.txt")) return 0;
+    File f = FFat.open("/todo.txt", "r");
+    if (!f) return 0;
+    while (f.available() && n < maxN) {
+      String ln = f.readStringUntil('\n');
+      ln.trim();
+      if (ln.length() < 3 || ln[1] != '|') continue;
+      dones[n] = (ln[0] == '1');
+      lines[n] = ln.substring(2);
+      lines[n].trim();
+      if (lines[n].length() > 0) n++;
+    }
+    f.close();
+    return n;
+  }
+  static bool writeSysTodoDisk(const String lines[], const bool dones[], int n) {
+    if (!ffat_ready) return false;
+    File f = FFat.open("/todo.txt", "w");
+    if (!f) return false;
+    for (int i = 0; i < n; i++) {
+      f.print(dones[i] ? '1' : '0');
+      f.print('|');
+      f.println(lines[i]);
+    }
+    f.close();
+    return true;
+  }
+  static int l_sys_todo_list(lua_State* s) {
+    String lines[16];
+    bool dones[16];
+    int n = readSysTodoDisk(lines, dones, 16);
+    lua_createtable(s, n, 0);
+    for (int i = 0; i < n; i++) {
+      lua_createtable(s, 0, 2);
+      lua_pushstring(s, lines[i].c_str()); lua_setfield(s, -2, "text");
+      lua_pushboolean(s, dones[i] ? 1 : 0); lua_setfield(s, -2, "done");
+      lua_rawseti(s, -2, i + 1);
+    }
+    return 1;
+  }
+  static int l_sys_todo_add(lua_State* s) {
+    String txt = luaL_checkstring(s, 1);
+    txt.trim(); txt.replace("|", " "); txt.replace("\r", " "); txt.replace("\n", " ");
+    String lines[16]; bool dones[16];
+    int n = readSysTodoDisk(lines, dones, 16);
+    if (txt.length() == 0 || n >= 16) {
+      lua_pushboolean(s, 0);
+      lua_pushinteger(s, n);
+      return 2;
+    }
+    lines[n] = txt.substring(0, 48);
+    dones[n] = false;
+    n++;
+    bool ok = writeSysTodoDisk(lines, dones, n);
+    lua_pushboolean(s, ok ? 1 : 0);
+    lua_pushinteger(s, n);
+    return 2;
+  }
+  static int l_sys_todo_toggle(lua_State* s) {
+    int idx = (int)luaL_checkinteger(s, 1) - 1; // 1-based
+    String lines[16]; bool dones[16];
+    int n = readSysTodoDisk(lines, dones, 16);
+    if (idx < 0 || idx >= n) { lua_pushboolean(s, 0); return 1; }
+    if (!lua_isnoneornil(s, 2)) dones[idx] = (lua_toboolean(s, 2) != 0);
+    else dones[idx] = !dones[idx];
+    bool ok = writeSysTodoDisk(lines, dones, n);
+    lua_pushboolean(s, ok ? 1 : 0);
+    lua_pushboolean(s, dones[idx] ? 1 : 0);
+    return 2;
+  }
+  static int l_sys_todo_del(lua_State* s) {
+    int idx = (int)luaL_checkinteger(s, 1) - 1; // 1-based
+    String lines[16]; bool dones[16];
+    int n = readSysTodoDisk(lines, dones, 16);
+    if (idx < 0 || idx >= n) { lua_pushboolean(s, 0); lua_pushinteger(s, n); return 2; }
+    for (int i = idx; i + 1 < n; i++) { lines[i] = lines[i + 1]; dones[i] = dones[i + 1]; }
+    n--;
+    bool ok = writeSysTodoDisk(lines, dones, n);
+    lua_pushboolean(s, ok ? 1 : 0);
+    lua_pushinteger(s, n);
+    return 2;
+  }
+  static int l_sys_todo_clear(lua_State* s) {
+    bool onlyDone = lua_isnoneornil(s, 1) ? true : (lua_toboolean(s, 1) != 0);
+    String lines[16]; bool dones[16];
+    int n = readSysTodoDisk(lines, dones, 16);
+    int w = 0;
+    if (onlyDone) {
+      for (int i = 0; i < n; i++) {
+        if (!dones[i]) { lines[w] = lines[i]; dones[w] = false; w++; }
+      }
+    }
+    bool ok = writeSysTodoDisk(lines, dones, w);
+    lua_pushboolean(s, ok ? 1 : 0);
+    lua_pushinteger(s, w);
+    return 2;
+  }
+  static int l_sys_album_list(lua_State* s) {
+    LuaAppScene* sc = fromLua(s);
+    if (!sc) { lua_createtable(s, 0, 0); return 1; }
+    bool force = lua_toboolean(s, 1) != 0;
+    sc->ensureAlbumFileList(force);
+    lua_createtable(s, sc->albumFileCount, 0);
+    for (int i = 0; i < sc->albumFileCount; i++) {
+      lua_pushstring(s, sc->albumFiles[i]);
+      lua_rawseti(s, -2, i + 1);
+    }
+    return 1;
+  }
+  static int l_sys_album_count(lua_State* s) {
+    LuaAppScene* sc = fromLua(s);
+    if (!sc) { lua_pushinteger(s, 0); return 1; }
+    bool force = lua_toboolean(s, 1) != 0;
+    sc->ensureAlbumFileList(force);
+    lua_pushinteger(s, sc->albumFileCount);
+    return 1;
+  }
+  static int l_sys_album_refresh(lua_State* s) {
+    LuaAppScene* sc = fromLua(s);
+    if (!sc) { lua_pushinteger(s, 0); return 1; }
+    sc->albumCacheName[0] = '\0';
+    sc->ensureAlbumFileList(true);
+    lua_pushinteger(s, sc->albumFileCount);
+    return 1;
+  }
+  static int l_sys_album_bounds(lua_State* s) {
+    LuaAppScene* sc = fromLua(s);
+    if (!sc) return 0;
+    if (!lua_isnoneornil(s, 1)) {
+      const char* targetName = nullptr;
+      if (lua_isinteger(s, 1) || lua_type(s, 1) == LUA_TNUMBER) {
+        sc->ensureAlbumFileList();
+        if (sc->albumFileCount > 0) {
+          int idx = (int)lua_tointeger(s, 1);
+          int zeroIdx = ((idx - 1) % sc->albumFileCount + sc->albumFileCount) % sc->albumFileCount;
+          targetName = sc->albumFiles[zeroIdx];
+        }
+      } else if (lua_type(s, 1) == LUA_TSTRING) {
+        targetName = lua_tostring(s, 1);
+      }
+      if (targetName) sc->loadAlbumPhotoByName(targetName);
+    }
+    lua_pushinteger(s, sc->albumContentX);
+    lua_pushinteger(s, sc->albumContentY);
+    lua_pushinteger(s, sc->albumContentW);
+    lua_pushinteger(s, sc->albumContentH);
+    return 4;
+  }
+  static int l_sys_lyric(lua_State* s) {
+    lua_createtable(s, 0, 9);
+    if (g_lyric_snap && g_lyric_snap->synced) {
+      lua_pushboolean(s, 1);                          lua_setfield(s, -2, "synced");
+      lua_pushstring(s, g_lyric_snap->title);         lua_setfield(s, -2, "title");
+      lua_pushstring(s, g_lyric_snap->artist);        lua_setfield(s, -2, "artist");
+      lua_pushstring(s, g_lyric_snap->prev);          lua_setfield(s, -2, "prev");
+      lua_pushstring(s, g_lyric_snap->line0);         lua_setfield(s, -2, "line");
+      lua_pushstring(s, g_lyric_snap->line1);         lua_setfield(s, -2, "sub");
+      lua_pushstring(s, g_lyric_snap->next);          lua_setfield(s, -2, "next");
+      lua_pushnumber(s, g_lyric_snap->progress);      lua_setfield(s, -2, "progress");
+      lua_pushboolean(s, g_lyric_snap->playing ? 1 : 0); lua_setfield(s, -2, "playing");
+    } else {
+      lua_pushboolean(s, 0);  lua_setfield(s, -2, "synced");
+      lua_pushstring(s, "");  lua_setfield(s, -2, "title");
+      lua_pushstring(s, "");  lua_setfield(s, -2, "artist");
+      lua_pushstring(s, "");  lua_setfield(s, -2, "prev");
+      lua_pushstring(s, "");  lua_setfield(s, -2, "line");
+      lua_pushstring(s, "");  lua_setfield(s, -2, "sub");
+      lua_pushstring(s, "");  lua_setfield(s, -2, "next");
+      lua_pushnumber(s, 0.0); lua_setfield(s, -2, "progress");
+      lua_pushboolean(s, 0);  lua_setfield(s, -2, "playing");
+    }
+    return 1;
+  }
+  static int l_sys_info(lua_State* s) {
+    LuaAppScene* sc = fromLua(s);
+    const char* appId = (sc && g_luaMetas && sc->metaSlot >= 0 && sc->metaSlot < MAX_LUA_SLOTS)
+                          ? g_luaMetas[sc->metaSlot].id : "lua";
+    lua_createtable(s, 0, 15);
+    lua_pushstring(s, CYBER_APP_VERSION); lua_setfield(s, -2, "version");
+    lua_pushstring(s, appId);             lua_setfield(s, -2, "appId");
+    lua_pushnumber(s, current_fps);       lua_setfield(s, -2, "fps");
+    lua_pushnumber(s, stat_render_ms);    lua_setfield(s, -2, "renderMs");
+    lua_pushinteger(s, (lua_Integer)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) / 1024u));
+    lua_setfield(s, -2, "freeDramKB");
+    lua_pushinteger(s, (lua_Integer)(ESP.getFreePsram() / 1024u));
+    lua_setfield(s, -2, "freePsramKB");
+    lua_pushinteger(s, (lua_Integer)(ffat_ready ? (FFat.freeBytes() / 1024u) : 0u));
+    lua_setfield(s, -2, "freeFfatKB");
+    lua_pushinteger(s, (lua_Integer)(sc ? sc->allocState.usedBytes : 0u));
+    lua_setfield(s, -2, "luaUsedBytes");
+    lua_pushinteger(s, (lua_Integer)(sc ? sc->allocState.limitBytes : LUA_VM_MAX_PSRAM_BYTES));
+    lua_setfield(s, -2, "luaLimitBytes");
+    lua_pushinteger(s, lcd_brightness);   lua_setfield(s, -2, "brightness");
+    lua_pushinteger(s, power_save_mode);  lua_setfield(s, -2, "powerMode");
+    lua_pushboolean(s, audio_muted ? 1 : 0); lua_setfield(s, -2, "muted");
+    lua_pushboolean(s, dnd_enabled ? 1 : 0); lua_setfield(s, -2, "dnd");
+    lua_pushinteger(s, audio_volume);     lua_setfield(s, -2, "volume");
+    lua_pushboolean(s, usb_host_connected ? 1 : 0); lua_setfield(s, -2, "usb");
+    return 1;
+  }
+  static int l_sys_budget(lua_State* s) {
+    LuaAppScene* sc = fromLua(s);
+    if (!sc) { lua_pushinteger(s, LUA_WATCHDOG_INSNS); return 1; }
+    if (!lua_isnoneornil(s, 1)) {
+      sc->watchdogInsns = constrain((int)luaL_checkinteger(s, 1), LUA_WATCHDOG_INSNS_MIN, LUA_WATCHDOG_INSNS_MAX);
+    }
+    lua_pushinteger(s, sc->watchdogInsns);
+    return 1;
+  }
+
   void registerBindings() {
     lua_pushlightuserdata(L, this);
     lua_setfield(L, LUA_REGISTRYINDEX, "_cyber_scene");
 
     static const luaL_Reg gfxLib[] = {
-      {"clear", l_gfx_clear}, {"color", l_gfx_color}, {"alpha", l_gfx_alpha},
-      {"lineWidth", l_gfx_lineWidth}, {"line", l_gfx_line}, {"rect", l_gfx_rect},
+      {"clear", l_gfx_clear}, {"color", l_gfx_color},
+      {"fillStyle", l_gfx_fillStyle}, {"strokeStyle", l_gfx_strokeStyle},
+      {"alpha", l_gfx_alpha}, {"lineWidth", l_gfx_lineWidth},
+      {"save", l_gfx_save}, {"restore", l_gfx_restore},
+      {"translate", l_gfx_translate}, {"scale", l_gfx_scale},
+      {"rotate", l_gfx_rotate}, {"transform", l_gfx_transform},
+      {"resetTransform", l_gfx_resetTransform},
+      {"blend", l_gfx_blend}, {"shadow", l_gfx_shadow}, {"dash", l_gfx_dash},
+      {"linearGrad", l_gfx_linearGrad}, {"radialGrad", l_gfx_radialGrad}, {"gradStop", l_gfx_gradStop},
+      {"beginPath", l_gfx_beginPath}, {"moveTo", l_gfx_moveTo}, {"lineTo", l_gfx_lineTo},
+      {"quadTo", l_gfx_quadTo}, {"bezierTo", l_gfx_bezierTo}, {"arcTo", l_gfx_arcTo},
+      {"arcPath", l_gfx_arcPath}, {"ellipsePath", l_gfx_ellipsePath},
+      {"rectPath", l_gfx_rectPath}, {"bsplinePath", l_gfx_bsplinePath},
+      {"closePath", l_gfx_closePath}, {"fill", l_gfx_fill}, {"stroke", l_gfx_stroke},
+      {"glowStroke", l_gfx_glowStroke}, {"bspline", l_gfx_bspline},
+      {"clip", l_gfx_clip}, {"clipRect", l_gfx_clipRect},
+      {"line", l_gfx_line}, {"rect", l_gfx_rect},
       {"roundRect", l_gfx_roundRect}, {"circle", l_gfx_circle}, {"arc", l_gfx_arc},
       {"ellipse", l_gfx_ellipse}, {"poly", l_gfx_poly}, {"glowDot", l_gfx_glowDot},
-      {"text", l_gfx_text}, {nullptr, nullptr}
+      {"text", l_gfx_text}, {"measureText", l_gfx_measureText},
+      {"bayerBackdrop", l_gfx_bayerBackdrop},
+      {"albumImage", l_gfx_albumImage}, {"rgb565", l_gfx_rgb565},
+      {"bgCache", l_gfx_bgCache}, {"bgSave", l_gfx_bgSave}, {"autoClear", l_gfx_autoClear},
+      {nullptr, nullptr}
     };
     luaL_newlib(L, gfxLib);
     lua_setglobal(L, "gfx");
 
     static const luaL_Reg holoLib[] = {
       {"camera", l_holo_camera}, {"project", l_holo_project},
-      {"curve", l_holo_curve}, {"loft", l_holo_loft}, {"tube", l_holo_tube},
+      {"curve", l_holo_curve}, {"catmull", l_holo_catmull},
+      {"loft", l_holo_loft}, {"tube", l_holo_tube},
       {"shell3d", l_holo_shell3d}, {"poly3d", l_holo_poly3d},
+      {"polyline3d", l_holo_polyline3d}, {"bspline3d", l_holo_bspline3d},
       {"pool", l_holo_pool}, {"moon", l_holo_moon},
       {"line3d", l_holo_line3d}, {"dot3d", l_holo_dot3d},
+      {"dots3d", l_holo_dots3d}, {"particles3d", l_holo_particles3d},
       {"orb3d", l_holo_orb3d}, {"ring3d", l_holo_ring3d},
-      {"box3d", l_holo_box3d}, {"flush", l_holo_flush},
+      {"box3d", l_holo_box3d}, {"quatRotate", l_holo_quatRotate},
+      {"flush", l_holo_flush},
+      {"bioPose", l_holo_bioPose}, {"bioMouth", l_holo_bioMouth},
+      {"bioBody", l_holo_bioBody}, {"bioPectoral", l_holo_bioPectoral},
+      {"bioFin", l_holo_bioFin}, {"bioDot", l_holo_bioDot}, {"bioEye", l_holo_bioEye},
+      {"pBegin", l_holo_pBegin}, {"pMove", l_holo_pMove}, {"pLine", l_holo_pLine},
+      {"pQuad", l_holo_pQuad}, {"pBez", l_holo_pBez}, {"pEnd", l_holo_pEnd},
+      {"bioAnimal", l_holo_bioAnimal}, {"seaweed2d", l_holo_seaweed2d},
+      {"scapeStem3d", l_holo_scapeStem3d}, {"scapeCarpet3d", l_holo_scapeCarpet3d},
+      {"aquaShadows", l_holo_aquaShadows}, {"aquaMotes", l_holo_aquaMotes},
+      {"flockBatch", l_holo_flockBatch},
+      {"aquaSync", l_holo_aquaSync}, {"aquaPull", l_holo_aquaPull},
+      {"aquaStep", l_holo_aquaStep}, {"aquaRender", l_holo_aquaRender},
+      {"aquaAct", l_holo_aquaAct}, {"aquaBusy", l_holo_aquaBusy},
       {nullptr, nullptr}
     };
     luaL_newlib(L, holoLib);
@@ -1508,25 +3959,49 @@ struct LuaAppScene {
     lua_setglobal(L, "sfx");
 
     static const luaL_Reg kvLib[] = {
-      {"get", l_kv_get}, {"set", l_kv_set}, {nullptr, nullptr}
+      {"get", l_kv_get}, {"set", l_kv_set},
+      {"del", l_kv_del}, {"clear", l_kv_clear}, {"keys", l_kv_keys},
+      {nullptr, nullptr}
     };
     luaL_newlib(L, kvLib);
     lua_setglobal(L, "kv");
 
     static const luaL_Reg netLib[] = {
-      {"http_get", l_net_http_get}, {"json_get", l_net_json_get},
+      {"http_get", l_net_http_get}, {"http_post", l_net_http_post},
+      {"json_get", l_net_json_get},
       {"weather", l_net_weather}, {"wifi", l_net_wifi},
       {nullptr, nullptr}
     };
     luaL_newlib(L, netLib);
     lua_setglobal(L, "net");
 
+    static const luaL_Reg sysLib[] = {
+      {"todo_list", l_sys_todo_list}, {"todo_add", l_sys_todo_add},
+      {"todo_toggle", l_sys_todo_toggle}, {"todo_del", l_sys_todo_del},
+      {"todo_clear", l_sys_todo_clear},
+      {"album_list", l_sys_album_list}, {"album_count", l_sys_album_count},
+      {"album_refresh", l_sys_album_refresh}, {"album_bounds", l_sys_album_bounds},
+      {"lyric", l_sys_lyric}, {"info", l_sys_info}, {"budget", l_sys_budget},
+      {nullptr, nullptr}
+    };
+    luaL_newlib(L, sysLib);
+    lua_setglobal(L, "sys");
+
     lua_pushinteger(L, LCD_W); lua_setglobal(L, "W");
     lua_pushinteger(L, LCD_H); lua_setglobal(L, "H");
   }
 
   void closeVm() {
+    disarmWatchdog();
+#ifdef ARDUINO
+    if (wdTimer) {
+      esp_timer_delete(wdTimer);
+      wdTimer = nullptr;
+    }
+#endif
     flushKvToDisk();
+    freeAlbumResources();
+    inpTableRef = LUA_NOREF;
     if (L) {
       lua_close(L);
       L = nullptr;
@@ -1541,7 +4016,12 @@ struct LuaAppScene {
   bool reloadFromDisk() {
     closeVm();
     loadedOk = false;
+    watchdogInsns = LUA_WATCHDOG_INSNS;
     hasOnTilt = false;
+    hasOnCommand = false;
+    hasOnLyricSync = false;
+    hasOnConfigGet = false;
+    hasOnConfigSet = false;
     yawBaseSet = false;
     lastErr[0] = '\0';
     loadKvFromDisk();
@@ -1558,9 +4038,9 @@ struct LuaAppScene {
       return false;
     }
     size_t sz = f.size();
-    if (sz == 0 || sz > 96u * 1024u) {
+    if (sz == 0 || sz > LUA_MAX_CODE_BYTES) {
       f.close();
-      setError("invalid .lua size (max 96KB)");
+      setError("invalid .lua size (max 160KB)");
       return false;
     }
     char* src = (char*)ps_malloc(sz + 1);
@@ -1584,7 +4064,6 @@ struct LuaAppScene {
     }
     luaL_openlibs(L);
     registerBindings();
-    lua_sethook(L, luaWatchdogHook, LUA_MASKCOUNT, LUA_WATCHDOG_INSNS);
 
     int st = luaL_loadbuffer(L, src, rd, g_luaMetas[metaSlot].id);
     free(src);
@@ -1593,15 +4072,26 @@ struct LuaAppScene {
       lua_pop(L, 1);
       return false;
     }
+    armWatchdog();
     if (lua_pcall(L, 0, 0, 0) != LUA_OK) {
+      disarmWatchdog();
       setError(lua_tostring(L, -1));
       lua_pop(L, 1);
       return false;
     }
+    disarmWatchdog();
 
-    lua_getglobal(L, "on_tilt");
-    hasOnTilt = lua_isfunction(L, -1);
-    lua_pop(L, 1);
+    auto checkFn = [&](const char* name) -> bool {
+      lua_getglobal(L, name);
+      bool fn = lua_isfunction(L, -1);
+      lua_pop(L, 1);
+      return fn;
+    };
+    hasOnTilt      = checkFn("on_tilt");
+    hasOnCommand   = checkFn("on_command");
+    hasOnLyricSync = checkFn("on_lyric_sync");
+    hasOnConfigGet = checkFn("on_config_get");
+    hasOnConfigSet = checkFn("on_config_set");
 
     loadedOk = true;
     callSimpleHook("init");
@@ -1617,36 +4107,50 @@ struct LuaAppScene {
       baseYawDeg = in.yawDeg;
       yawBaseSet = true;
     }
-    lua_createtable(L, 0, 15);
+    if (inpTableRef == LUA_NOREF) {
+      lua_createtable(L, 0, 22);
+      lua_pushvalue(L, -1);
+      inpTableRef = luaL_ref(L, LUA_REGISTRYINDEX);
+    } else {
+      lua_rawgeti(L, LUA_REGISTRYINDEX, inpTableRef);
+    }
     lua_pushnumber(L, in.uptimeSec);              lua_setfield(L, -2, "t");
     lua_pushnumber(L, in.dt);                     lua_setfield(L, -2, "dt");
     lua_pushnumber(L, in.pitchDeg);               lua_setfield(L, -2, "pitch");
     lua_pushnumber(L, in.rollDeg);                lua_setfield(L, -2, "roll");
     lua_pushnumber(L, in.yawDeg - baseYawDeg);    lua_setfield(L, -2, "yaw");
     lua_pushnumber(L, in.motionEnergy);           lua_setfield(L, -2, "energy");
+    lua_pushnumber(L, in.quat[0]);                lua_setfield(L, -2, "qw");
+    lua_pushnumber(L, in.quat[1]);                lua_setfield(L, -2, "qx");
+    lua_pushnumber(L, in.quat[2]);                lua_setfield(L, -2, "qy");
+    lua_pushnumber(L, in.quat[3]);                lua_setfield(L, -2, "qz");
     lua_pushnumber(L, in.unixSec);                lua_setfield(L, -2, "unix");
     lua_pushinteger(L, in.year);                  lua_setfield(L, -2, "year");
     lua_pushinteger(L, in.wday);                  lua_setfield(L, -2, "wday");
     lua_pushinteger(L, in.hour);                  lua_setfield(L, -2, "hour");
     lua_pushinteger(L, in.minute);                lua_setfield(L, -2, "minute");
     lua_pushinteger(L, in.second);                lua_setfield(L, -2, "second");
+    lua_pushinteger(L, in.msec);                  lua_setfield(L, -2, "msec");
     lua_pushinteger(L, in.month);                 lua_setfield(L, -2, "month");
     lua_pushinteger(L, in.day);                   lua_setfield(L, -2, "day");
+    lua_pushboolean(L, in.mirror ? 1 : 0);        lua_setfield(L, -2, "mirror");
+    lua_pushboolean(L, in.muted ? 1 : 0);         lua_setfield(L, -2, "muted");
     lua_pushboolean(L, in.thumbnail ? 1 : 0);     lua_setfield(L, -2, "thumbnail");
   }
 
   void callSimpleHook(const char* fnName) {
     if (!loadedOk || !L) return;
-    lua_sethook(L, luaWatchdogHook, LUA_MASKCOUNT, LUA_WATCHDOG_INSNS);
     lua_getglobal(L, fnName);
     if (!lua_isfunction(L, -1)) {
       lua_pop(L, 1);
       return;
     }
+    armWatchdog();
     if (lua_pcall(L, 0, 0, 0) != LUA_OK) {
       setError(lua_tostring(L, -1));
       lua_pop(L, 1);
     }
+    disarmWatchdog();
   }
 
   const char* step(const HostInput& in) {
@@ -1654,17 +4158,19 @@ struct LuaAppScene {
       hasPendingCue = false;
       return nullptr;
     }
-    lua_sethook(L, luaWatchdogHook, LUA_MASKCOUNT, LUA_WATCHDOG_INSNS);
     lua_getglobal(L, "step");
     if (lua_isfunction(L, -1)) {
       lua_pushnumber(L, constrain(in.dt, 0.001f, 0.1f));
       pushInputTable(in);
+      armWatchdog();
       if (lua_pcall(L, 2, 1, 0) != LUA_OK) {
+        disarmWatchdog();
         setError(lua_tostring(L, -1));
         lua_pop(L, 1);
         hasPendingCue = false;
         return nullptr;
       }
+      disarmWatchdog();
       if (lua_isstring(L, -1)) {
         const char* retCue = lua_tostring(L, -1);
         if (retCue && *retCue) {
@@ -1683,8 +4189,10 @@ struct LuaAppScene {
   }
 
   void render(CyberCanvas::Canvas2D& ctx, const HostInput& in) {
-    if (ctx.fb) memset(ctx.fb, 0, LCD_W * LCD_H * sizeof(uint16_t));
-    else { ctx.fillStyle = "#000000"; ctx.fillRect(0, 0, LCD_W, LCD_H); }
+    if (!skipAutoClear || !loadedOk || !L) {
+      if (ctx.fb) memset(ctx.fb, 0, LCD_W * LCD_H * sizeof(uint16_t));
+      else { ctx.fillStyle = "#000000"; ctx.fillRect(0, 0, LCD_W, LCD_H); }
+    }
 
     if (!loadedOk || !L) {
       ctx.strokeStyle = "#ff4f79";
@@ -1707,19 +4215,22 @@ struct LuaAppScene {
 
     curCtx = &ctx;
     strncpy(curCss, "#00ebff", sizeof(curCss));
+    curFillGrad = -1;
+    curStrokeGrad = -1;
     curAlpha = 1.0f;
     curLineW = 1.2f;
     colorPoolCount = 0;
     drawQueue.clear();
 
-    lua_sethook(L, luaWatchdogHook, LUA_MASKCOUNT, LUA_WATCHDOG_INSNS);
     lua_getglobal(L, "render");
     if (lua_isfunction(L, -1)) {
       pushInputTable(in);
+      armWatchdog();
       if (lua_pcall(L, 1, 0, 0) != LUA_OK) {
         setError(lua_tostring(L, -1));
         lua_pop(L, 1);
       }
+      disarmWatchdog();
     } else {
       lua_pop(L, 1);
     }
@@ -1730,13 +4241,22 @@ struct LuaAppScene {
   void onSecondary() { callSimpleHook("on_secondary"); }
   void onKnock()     { callSimpleHook("on_knock"); }
 
-  void onCommand(const char* cmd, const char*) {
+  void onCommand(const char* cmd, const char* val) {
     if (!cmd) return;
-    if (strcmp(cmd, "reload") == 0) {
+    if (strcmp(cmd, "vm_reload") == 0 || (strcmp(cmd, "reload") == 0 && val && strcmp(val, "__vm") == 0)) {
       reloadFromDisk();
       return;
     }
+    if (strcmp(cmd, "reload") == 0) {
+      albumListValid = false;
+      albumCacheName[0] = '\0';
+      if (!hasOnCommand || !loadedOk || !L) {
+        reloadFromDisk();
+        return;
+      }
+    }
     if (!loadedOk || !L) return;
+
     int dir = 0;
     if (strcmp(cmd, "tilt_left") == 0) dir = -1;
     else if (strcmp(cmd, "tilt_right") == 0) dir = 1;
@@ -1744,14 +4264,15 @@ struct LuaAppScene {
     else if (strcmp(cmd, "tilt_back") == 0) dir = -2;
     if (dir != 0 && hasOnTilt) {
       luaSfxTriggered = false;
-      lua_sethook(L, luaWatchdogHook, LUA_MASKCOUNT, LUA_WATCHDOG_INSNS);
       lua_getglobal(L, "on_tilt");
       if (lua_isfunction(L, -1)) {
         lua_pushinteger(L, dir);
+        armWatchdog();
         if (lua_pcall(L, 1, 0, 0) != LUA_OK) {
           setError(lua_tostring(L, -1));
           lua_pop(L, 1);
         }
+        disarmWatchdog();
         if (hasPendingCue) {
           playCue(pendingCueBuf);
           hasPendingCue = false;
@@ -1761,7 +4282,113 @@ struct LuaAppScene {
       } else {
         lua_pop(L, 1);
       }
+      return;
     }
+
+    if (hasOnCommand) {
+      lua_getglobal(L, "on_command");
+      if (lua_isfunction(L, -1)) {
+        lua_pushstring(L, cmd);
+        lua_pushstring(L, val ? val : "");
+        armWatchdog();
+        if (lua_pcall(L, 2, 0, 0) != LUA_OK) {
+          setError(lua_tostring(L, -1));
+          lua_pop(L, 1);
+        }
+        disarmWatchdog();
+        if (hasPendingCue) {
+          playCue(pendingCueBuf);
+          hasPendingCue = false;
+        }
+      } else {
+        lua_pop(L, 1);
+      }
+    }
+  }
+
+  void onLyricSync(const char* title, const char* artist, const char* prev,
+                   const char* line0, const char* line1, const char* next,
+                   float prog, bool playing) {
+    if (!loadedOk || !L || !hasOnLyricSync) return;
+    lua_getglobal(L, "on_lyric_sync");
+    if (lua_isfunction(L, -1)) {
+      lua_createtable(L, 0, 9);
+      lua_pushboolean(L, 1);                          lua_setfield(L, -2, "synced");
+      lua_pushstring(L, title ? title : "");          lua_setfield(L, -2, "title");
+      lua_pushstring(L, artist ? artist : "");        lua_setfield(L, -2, "artist");
+      lua_pushstring(L, prev ? prev : "");            lua_setfield(L, -2, "prev");
+      lua_pushstring(L, line0 ? line0 : "");          lua_setfield(L, -2, "line");
+      lua_pushstring(L, line1 ? line1 : "");          lua_setfield(L, -2, "sub");
+      lua_pushstring(L, next ? next : "");            lua_setfield(L, -2, "next");
+      lua_pushnumber(L, prog);                        lua_setfield(L, -2, "progress");
+      lua_pushboolean(L, playing ? 1 : 0);            lua_setfield(L, -2, "playing");
+      armWatchdog();
+      if (lua_pcall(L, 1, 0, 0) != LUA_OK) {
+        setError(lua_tostring(L, -1));
+        lua_pop(L, 1);
+      }
+      disarmWatchdog();
+    } else {
+      lua_pop(L, 1);
+    }
+  }
+
+  size_t getConfigJson(char* buf, size_t maxLen) const {
+    if (!buf || maxLen < 4 || !loadedOk || !L || !hasOnConfigGet) return 0;
+    lua_getglobal(L, "on_config_get");
+    if (!lua_isfunction(L, -1)) {
+      lua_pop(L, 1);
+      return 0;
+    }
+    const_cast<LuaAppScene*>(this)->armWatchdog();
+    if (lua_pcall(L, 0, 1, 0) != LUA_OK) {
+      const_cast<LuaAppScene*>(this)->disarmWatchdog();
+      const_cast<LuaAppScene*>(this)->setError(lua_tostring(L, -1));
+      lua_pop(L, 1);
+      return 0;
+    }
+    const_cast<LuaAppScene*>(this)->disarmWatchdog();
+    size_t jLen = 0;
+    const char* jStr = lua_tolstring(L, -1, &jLen);
+    size_t outN = 0;
+    if (jStr && jLen > 0 && jLen + 1 <= maxLen) {
+      memcpy(buf, jStr, jLen);
+      buf[jLen] = '\0';
+      outN = jLen;
+    }
+    lua_pop(L, 1);
+    return outN;
+  }
+
+  bool applyConfig(const char* action, const char* payload, char* errBuf, size_t errMax) {
+    if (!loadedOk || !L || !hasOnConfigSet) {
+      if (errBuf && errMax) snprintf(errBuf, errMax, "on_config_set not defined");
+      return false;
+    }
+    lua_getglobal(L, "on_config_set");
+    if (!lua_isfunction(L, -1)) {
+      lua_pop(L, 1);
+      return false;
+    }
+    lua_pushstring(L, action ? action : "set");
+    lua_pushstring(L, payload ? payload : "");
+    armWatchdog();
+    if (lua_pcall(L, 2, 2, 0) != LUA_OK) {
+      disarmWatchdog();
+      const char* em = lua_tostring(L, -1);
+      if (errBuf && errMax) snprintf(errBuf, errMax, "%s", em ? em : "lua error");
+      setError(em);
+      lua_pop(L, 1);
+      return false;
+    }
+    disarmWatchdog();
+    bool ok = lua_isnoneornil(L, -2) ? true : (lua_toboolean(L, -2) != 0);
+    if (!ok && errBuf && errMax && lua_isstring(L, -1)) {
+      snprintf(errBuf, errMax, "%s", lua_tostring(L, -1));
+    }
+    lua_pop(L, 2);
+    flushKvToDisk();
+    return ok;
   }
 
   size_t saveState(uint8_t*, size_t) const {
@@ -1824,11 +4451,21 @@ static HostAppDesc makeLuaAppDesc(int metaSlot) {
   d.onCommandFn   = [](void* p, const char* c, const char* v) {
     if (p) static_cast<LuaAppScene*>(p)->onCommand(c, v);
   };
+  d.onLyricSyncFn = [](void* p, const char* t, const char* a, const char* pr,
+                       const char* l0, const char* l1, const char* nx, float prog, bool pl) {
+    if (p) static_cast<LuaAppScene*>(p)->onLyricSync(t, a, pr, l0, l1, nx, prog, pl);
+  };
   d.saveStateFn   = [](const void* p, uint8_t* b, size_t n) -> size_t {
     return p ? static_cast<const LuaAppScene*>(p)->saveState(b, n) : 0;
   };
   d.loadStateFn   = [](void* p, const uint8_t* b, size_t n) {
     if (p) static_cast<LuaAppScene*>(p)->loadState(b, n);
+  };
+  d.getConfigJsonFn = [](const void* p, char* buf, size_t maxLen) -> size_t {
+    return p ? static_cast<const LuaAppScene*>(p)->getConfigJson(buf, maxLen) : 0;
+  };
+  d.applyConfigFn = [](void* p, const char* act, const char* pay, char* errB, size_t errM) -> bool {
+    return p ? static_cast<LuaAppScene*>(p)->applyConfig(act, pay, errB, errM) : false;
   };
   return d;
 }
@@ -2481,8 +5118,8 @@ inline bool installOrUpdateLuaApp(const String& id, const String& name, const St
     if (errOut) snprintf(errOut, errCap, "应用 ID 须为内置 ID 或 lua_ 开头 (5~22位小写字母/数字/下划线)");
     return false;
   }
-  if (!codePtr || codeLen < 8 || codeLen > 96u * 1024u) {
-    if (errOut) snprintf(errOut, errCap, "Lua 代码长度须在 8B ~ 96KB 之间");
+  if (!codePtr || codeLen < 8 || codeLen > LUA_MAX_CODE_BYTES) {
+    if (errOut) snprintf(errOut, errCap, "Lua 代码长度须在 8B ~ 160KB 之间");
     return false;
   }
   if (!verifyLuaSyntax(codePtr, codeLen, id.c_str(), errOut, errCap)) {
