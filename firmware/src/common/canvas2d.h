@@ -155,8 +155,11 @@ struct Gradient {
   // Precomputed constants populated in bake() to avoid per-pixel division/redundant math
   float dx = 1, dy = 0, invLen2 = 1;
   float dr = 1, invDr = 1, r0Sq = 0, radA = 0, invRadA = 0;
+  float invR1Sq255 = 0.0f;
   bool concentric = true;
+  bool concentricZero = false;
   bool radLinearA = false;
+  uint8_t sqLutIdx[256] = {};
   GradStop stops[8];
   int stopCount = 0;
   Color lut[64];
@@ -187,6 +190,15 @@ struct Gradient {
       invDr = (fabsf(dr) > 1e-5f) ? (1.0f / dr) : 0.0f;
       r0Sq = r0 * r0;
       concentric = (fabsf(dx) < 1e-4f && fabsf(dy) < 1e-4f);
+      concentricZero = (concentric && r0 <= 1e-4f && r1 > 1e-4f);
+      if (concentricZero) {
+        invR1Sq255 = 255.0f / (r1 * r1);
+        for (int k = 0; k < 256; k++) {
+          sqLutIdx[k] = (uint8_t)std::min(63, (int)(sqrtf((float)k * (1.0f / 255.0f)) * 63.0f + 0.5f));
+        }
+      } else {
+        invR1Sq255 = 0.0f;
+      }
       radA = dx * dx + dy * dy - dr * dr;
       radLinearA = (fabsf(radA) < 1e-5f);
       invRadA = radLinearA ? 0.0f : (1.0f / radA);
@@ -580,6 +592,13 @@ public:
       if (g.invLen2 > 0.0f) t = ((lx - g.x0) * g.dx + (ly - g.y0) * g.dy) * g.invLen2;
     } else {
       float ox = lx - g.x0, oy = ly - g.y0;
+      if (g.concentricZero) {
+        int k = (int)((ox * ox + oy * oy) * g.invR1Sq255);
+        if (k < 0) k = 0; else if (k > 255) k = 255;
+        const Color& c = g.lut[g.sqLutIdx[k]];
+        if (alphaScale >= 0.996f) return c;
+        return c.scaleAlpha(alphaScale);
+      }
       if (g.concentric) {
         float d = sqrtf(ox * ox + oy * oy);
         t = (d - g.r0) * g.invDr;
@@ -1642,7 +1661,7 @@ public:
             if (((uint32_t)uFix | (uint32_t)vFix) >= 65536u) continue;
             int sx = (uFix * imgW) >> 16;
             int sy = (vFix * imgH) >> 16;
-            uint16_t c16 = pgm_read_word(&pixels[sy * imgW + sx]);
+            uint16_t c16 = pixels[sy * imgW + sx];
             if ((c16 & 0xE79Cu) == 0) continue; // skip near-black space in 1 cycle
             uint16_t dst = row[px];
             int sr = (((c16 >> 11) & 0x1F) * baseA) >> 8;
@@ -1662,7 +1681,7 @@ public:
             if (r2 >= 256) continue;
             int sx = (uFix * imgW) >> 16;
             int sy = (vFix * imgH) >> 16;
-            uint16_t c16 = pgm_read_word(&pixels[sy * imgW + sx]);
+            uint16_t c16 = pixels[sy * imgW + sx];
             if ((c16 & 0xE79Cu) == 0) continue;
             int fall = 256 - r2;
             int a = (baseA * ((fall * fall) >> 8)) >> 8;

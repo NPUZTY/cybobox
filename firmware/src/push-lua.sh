@@ -14,8 +14,7 @@ exec python3 - "$@" <<'PY'
 import sys, os, re, glob, json, time, termios, select, argparse, urllib.request, urllib.parse
 
 BUILTINS = {
-    "aquarium", "nixie", "bikini", "flora", "aerospace", "cat",
-    "seasons", "lyric", "galaxy", "fireworks", "wind", "album", "todo"
+    "aquarium", "nixie", "flora"
 }
 
 def find_serial_port(explicit_port=None):

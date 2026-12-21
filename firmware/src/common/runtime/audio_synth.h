@@ -549,6 +549,7 @@ static void pushSfxVoice(SfxWaveType wave, uint32_t delayMs, uint32_t durMs, uin
     ampActive = true;
     audio_last_active_ms = millis();
   }
+  if (g_audioTaskHandle) xTaskNotifyGive(g_audioTaskHandle);
 }
 
 // 供动态 Lua 应用直接调用的自定义实时合成器接口
@@ -632,6 +633,7 @@ static bool pushSampleClip(const char* clipId, float gain = 1.0f, float pitchRat
     ampActive = true;
     audio_last_active_ms = millis();
   }
+  if (g_audioTaskHandle) xTaskNotifyGive(g_audioTaskHandle);
   return true;
 }
 
@@ -943,7 +945,7 @@ static void audioPdmTask(void*) {
         }
       }
       taskEXIT_CRITICAL(&g_audioMux);
-      if (hasActiveSfx) sfxHoldFrames = 140; // 保持约 2.2s 静音热待机，连续交互零唤醒延迟、不反复开关功放
+      if (hasActiveSfx) sfxHoldFrames = 375; // 保持约 6.0s 静音热待机，连续交互 0ms 瞬时出声、不反复开关功放
       else if (sfxHoldFrames > 0) sfxHoldFrames--;
     } else {
       sfxHoldFrames = 0;
@@ -954,7 +956,7 @@ static void audioPdmTask(void*) {
 
     if (!wantAudio && !hwEnabled) {
       ampActive = false;
-      vTaskDelay(pdMS_TO_TICKS(25));
+      ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(25));
       continue;
     }
 
@@ -967,17 +969,17 @@ static void audioPdmTask(void*) {
       size_t bw = 0;
       if (g_pdmTxChan) {
         i2s_channel_enable(g_pdmTxChan);
-        // 连送 3 帧静音 (~48ms)，让 PDM RC 低通滤波器彻底稳定在 50% 中点后再唤醒功放，消除开机 POP 音
-        for (int z = 0; z < 3; z++) {
+        // 连送 2 帧静音 (~32ms)，让 PDM RC 低通滤波器稳定在 50% 中点后再唤醒功放，消除开机 POP 音
+        for (int z = 0; z < 2; z++) {
           i2s_channel_write(g_pdmTxChan, pcmBuf, sizeof(pcmBuf), &bw, pdMS_TO_TICKS(40));
         }
       }
       pinMode(PIN_AMP_SD, OUTPUT);
       digitalWrite(PIN_AMP_SD, HIGH);
       audio_amp_switch_ms = millis();
-      // 关键：PAM8302A 手册从关断唤醒内部防爆音静音窗口 T_WU 约 40~50ms！
+      // PAM8302A 手册从关断唤醒内部防爆音静音窗口 T_WU 约 40~50ms (3 帧 = 48ms)
       if (g_pdmTxChan) {
-        for (int z = 0; z < 4; z++) {
+        for (int z = 0; z < 3; z++) {
           i2s_channel_write(g_pdmTxChan, pcmBuf, sizeof(pcmBuf), &bw, pdMS_TO_TICKS(40));
         }
       }
@@ -1228,7 +1230,7 @@ void startAudioEngine() {
     esp_err_t e2 = i2s_channel_init_pdm_tx_mode(g_pdmTxChan, &pdmCfg);
     if (e2 == ESP_OK) {
       BaseType_t rc = xTaskCreatePinnedToCore(
-        audioPdmTask, "audio_pdm", 3072, nullptr, 3, &g_audioTaskHandle, 0
+        audioPdmTask, "audio_pdm", 3072, nullptr, 2, &g_audioTaskHandle, 0
       );
       if (rc == pdPASS) {
         g_audioEngineStarted = true;

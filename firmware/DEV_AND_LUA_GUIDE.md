@@ -10,9 +10,9 @@
 
 ## 一、免编译玩转 Lua 全息脚本（0.8 秒实时上屏）
 
-只要你的盒子已经刷入了本仓库的固件（`cybobox-open-3in1-v1.1.0.bin` 或自行编译烧录），主控内部就已经运行着 **Lua 5.4 虚拟机 + Holo3D / HoloBioAccel 32 位硬件浮点加速渲染库**。
+只要你的盒子已经刷入了本仓库的固件（`cybobox-open-3in1-v1.2.0.bin` 或自行编译烧录），主控内部就已经运行着 **Lua 5.4 虚拟机 + Holo3D / HoloBioAccel 32 位硬件浮点加速渲染库**。
 
-> 📦 **内置完整旗舰 Lua 移植示例**：[`src/examples/`](./src/examples/) 目录下除入门示例 [`hello_cube.lua`](./src/examples/hello_cube.lua) 外，还附带了 **1:1 满帧硬件加速版赛博鱼缸 [`aquarium.lua`](./src/examples/aquarium.lua)** 与 **辉光管天气时钟 [`nixie.lua`](./src/examples/nixie.lua)**，支持同名热覆盖内置应用（`--id aquarium` / `--id nixie`）免重刷直接修改上屏！
+> 📦 **内置完整三款旗舰 Lua 移植示例**：[`src/examples/`](./src/examples/) 目录下除入门示例 [`hello_cube.lua`](./src/examples/hello_cube.lua) 外，还完整附带了 **1:1 满帧硬件加速版赛博鱼缸 [`aquarium.lua`](./src/examples/aquarium.lua)**、**辉光管天气时钟 [`nixie.lua`](./src/examples/nixie.lua)** 与 **赛博养花奇异生态箱 [`flora.lua`](./src/examples/flora.lua)**，支持同名热覆盖内置应用（`--id aquarium` / `--id nixie` / `--id flora`）免重刷直接修改上屏，且无损继承原 C++ 鱼缸存档！
 
 ### 1. 怎么把自己写的 `.lua` 推上盒子？
 

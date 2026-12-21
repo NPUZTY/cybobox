@@ -27,7 +27,7 @@ inline uint16_t blendNeonQuad565(uint16_t c0, uint16_t c1, uint16_t c2, uint16_t
   return (uint16_t)((r << 11) | (g << 5) | b);
 }
 
-inline void scaleFramebufferRowInPlace(uint16_t* fb, int y, int sy0, int sy1, float invS) {
+inline void scaleFramebufferRowInPlace(uint16_t* fb, int y, int sy0, int sy1, int32_t invSQ16) {
   uint16_t* dstRow = fb + y * LCD_W;
   if (sy0 < 0 || sy0 >= LCD_H) {
     memset(dstRow, 0, LCD_W * sizeof(uint16_t));
@@ -36,9 +36,11 @@ inline void scaleFramebufferRowInPlace(uint16_t* fb, int y, int sy0, int sy1, fl
   const uint16_t* srcRow0 = fb + sy0 * LCD_W;
   const uint16_t* srcRow1 = fb + sy1 * LCD_W;
 
-  // 左半行: x 从 ZOOM_PIVOT_X 递减到 0 (sx0 <= x，源像素严格在左侧未覆盖区)
+  // 左半行: x 从 ZOOM_PIVOT_X 递减到 0 (纯 Q16 整数步进，零 floorf)
+  int32_t sxQ16 = ((int32_t)ZOOM_PIVOT_X << 16) + 32768;
   for (int x = ZOOM_PIVOT_X; x >= 0; x--) {
-    int sx0 = ZOOM_PIVOT_X + (int)floorf((x - ZOOM_PIVOT_X) * invS + 0.5f);
+    int sx0 = (int)(sxQ16 >> 16);
+    sxQ16 -= invSQ16;
     if (sx0 < 0 || sx0 >= LCD_W) {
       dstRow[x] = 0x0000;
     } else {
@@ -46,9 +48,11 @@ inline void scaleFramebufferRowInPlace(uint16_t* fb, int y, int sy0, int sy1, fl
       dstRow[x] = blendNeonQuad565(srcRow0[sx0], srcRow0[sx1], srcRow1[sx0], srcRow1[sx1]);
     }
   }
-  // 右半行: x 从 ZOOM_PIVOT_X + 1 递增到 LCD_W - 1 (sx0 >= x，源像素严格在右侧未覆盖区)
+  // 右半行: x 从 ZOOM_PIVOT_X + 1 递增到 LCD_W - 1
+  sxQ16 = ((int32_t)ZOOM_PIVOT_X << 16) + invSQ16 + 32768;
   for (int x = ZOOM_PIVOT_X + 1; x < LCD_W; x++) {
-    int sx0 = ZOOM_PIVOT_X + (int)floorf((x - ZOOM_PIVOT_X) * invS + 0.5f);
+    int sx0 = (int)(sxQ16 >> 16);
+    sxQ16 += invSQ16;
     if (sx0 < 0 || sx0 >= LCD_W) {
       dstRow[x] = 0x0000;
     } else {
@@ -61,19 +65,64 @@ inline void scaleFramebufferRowInPlace(uint16_t* fb, int y, int sy0, int sy1, fl
 inline void scaleFramebufferInPlace(uint16_t* fb, float scale) {
   if (!fb || scale >= 0.996f) return;
   float s = Holo3D::clampf(scale, 0.25f, 0.996f);
-  float invS = 1.0f / s;
+  int32_t invSQ16 = (int32_t)((65536.0f / s) + 0.5f);
 
-  // 上半屏: y 从 ZOOM_PIVOT_Y 递减到 0 (sy0 <= y，源行严格在上方未覆盖区)
+  // 上半屏: y 从 ZOOM_PIVOT_Y 递减到 0
+  int32_t syQ16 = ((int32_t)ZOOM_PIVOT_Y << 16) + 32768;
   for (int y = ZOOM_PIVOT_Y; y >= 0; y--) {
-    int sy0 = ZOOM_PIVOT_Y + (int)floorf((y - ZOOM_PIVOT_Y) * invS + 0.5f);
+    int sy0 = (int)(syQ16 >> 16);
+    syQ16 -= invSQ16;
     int sy1 = (sy0 > 0) ? (sy0 - 1) : 0;
-    scaleFramebufferRowInPlace(fb, y, sy0, sy1, invS);
+    scaleFramebufferRowInPlace(fb, y, sy0, sy1, invSQ16);
   }
-  // 下半屏: y 从 ZOOM_PIVOT_Y + 1 递增到 LCD_H - 1 (sy0 >= y，源行严格在下方未覆盖区)
+  // 下半屏: y 从 ZOOM_PIVOT_Y + 1 递增到 LCD_H - 1
+  syQ16 = ((int32_t)ZOOM_PIVOT_Y << 16) + invSQ16 + 32768;
   for (int y = ZOOM_PIVOT_Y + 1; y < LCD_H; y++) {
-    int sy0 = ZOOM_PIVOT_Y + (int)floorf((y - ZOOM_PIVOT_Y) * invS + 0.5f);
+    int sy0 = (int)(syQ16 >> 16);
+    syQ16 += invSQ16;
     int sy1 = (sy0 + 1 < LCD_H) ? (sy0 + 1) : (LCD_H - 1);
-    scaleFramebufferRowInPlace(fb, y, sy0, sy1, invS);
+    scaleFramebufferRowInPlace(fb, y, sy0, sy1, invSQ16);
+  }
+}
+
+// 极速 Q16 定点缩略图缩放贴图（供进出应用缩放动画全程 60FPS 零掉帧，单帧 <1.5ms）
+inline void blitScaledThumbToFb(uint16_t* dstFb, const uint16_t* thumb, int thumbW, int thumbH, float scale) {
+  if (!dstFb) return;
+  memset(dstFb, 0, LCD_W * LCD_H * sizeof(uint16_t));
+  if (!thumb || thumbW <= 0 || thumbH <= 0) return;
+
+  float s = Holo3D::clampf(scale, 0.25f, 1.0f);
+  int dstW = (int)(LCD_W * s + 0.5f);
+  int dstH = (int)(LCD_H * s + 0.5f);
+  if (dstW < 1) dstW = 1;
+  if (dstH < 1) dstH = 1;
+  int dstX = (int)(ZOOM_PIVOT_X * (1.0f - s) + 0.5f);
+  int dstY = (int)(ZOOM_PIVOT_Y * (1.0f - s) + 0.5f);
+
+  int y0 = (dstY < 0) ? 0 : dstY;
+  int y1 = (dstY + dstH > LCD_H) ? LCD_H : (dstY + dstH);
+  int x0 = (dstX < 0) ? 0 : dstX;
+  int x1 = (dstX + dstW > LCD_W) ? LCD_W : (dstX + dstW);
+  if (x0 >= x1 || y0 >= y1) return;
+
+  uint32_t stepXQ16 = ((uint32_t)thumbW << 16) / (uint32_t)dstW;
+  uint32_t stepYQ16 = ((uint32_t)thumbH << 16) / (uint32_t)dstH;
+  uint32_t baseXQ16 = (uint32_t)(x0 - dstX) * stepXQ16;
+  uint32_t syQ16    = (uint32_t)(y0 - dstY) * stepYQ16;
+
+  for (int y = y0; y < y1; y++) {
+    int sy = (int)(syQ16 >> 16);
+    if (sy >= thumbH) sy = thumbH - 1;
+    syQ16 += stepYQ16;
+    const uint16_t* srcRow = thumb + sy * thumbW;
+    uint16_t* dstRow = dstFb + y * LCD_W;
+    uint32_t sxQ16 = baseXQ16;
+    for (int x = x0; x < x1; x++) {
+      int sx = (int)(sxQ16 >> 16);
+      if (sx >= thumbW) sx = thumbW - 1;
+      dstRow[x] = srcRow[sx];
+      sxQ16 += stepXQ16;
+    }
   }
 }
 

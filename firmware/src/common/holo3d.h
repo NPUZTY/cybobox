@@ -466,9 +466,11 @@ static inline void shell(Canvas2D& ctx, const std::vector<ProjPt>& outline, cons
     return Color(r, g, b, (uint8_t)(outA * 255.0f));
   };
   float rSafe = fmaxf(1.0f, radius);
+  float gx = center.x - rSafe * 0.20f;
+  float gy = center.y - rSafe * 0.30f;
   GradHandle g = ctx.createRadialGradient(
-    center.x - rSafe * 0.22f, center.y - rSafe * 0.35f, 0.0f,
-    center.x, center.y, rSafe * 1.12f
+    gx, gy, 0.0f,
+    gx, gy, rSafe * 1.26f
   );
   g.addColorStop(0.0f,  mixStop(0xbb / 255.0f, 0.96f));
   g.addColorStop(0.64f, mixStop(0x42 / 255.0f, 0.90f));

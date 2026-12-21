@@ -340,12 +340,12 @@ void updateMPU200Hz() {
       if (rawDir != JOY_DIR_LEFT && rawDir != JOY_DIR_RIGHT) joy_hold_repeating = false;
     }
     constexpr uint32_t JOY_LR_DWELL_MS = 25u;
-    constexpr uint32_t JOY_FWD_DWELL_MS = 50u;
-    constexpr uint32_t JOY_BACK_DWELL_MS = 90u;
-    constexpr uint32_t JOY_SAME_DIR_COOLDOWN_MS = 140u;
-    constexpr uint32_t JOY_CROSS_DIR_COOLDOWN_MS = 280u;
-    constexpr uint32_t JOY_HOLD_INITIAL_MS = 360u;
-    constexpr uint32_t JOY_HOLD_REPEAT_MS  = 260u;
+    constexpr uint32_t JOY_FWD_DWELL_MS = 45u;
+    constexpr uint32_t JOY_BACK_DWELL_MS = 85u;
+    constexpr uint32_t JOY_SAME_DIR_COOLDOWN_MS = 130u;
+    constexpr uint32_t JOY_CROSS_DIR_COOLDOWN_MS = 170u;
+    constexpr uint32_t JOY_HOLD_INITIAL_MS = 340u;
+    constexpr uint32_t JOY_HOLD_REPEAT_MS  = 230u;
 
     uint32_t needDwell = (joy_cand_dir == JOY_DIR_BACK) ? JOY_BACK_DWELL_MS
                        : ((joy_cand_dir == JOY_DIR_FWD) ? JOY_FWD_DWELL_MS : JOY_LR_DWELL_MS);
@@ -384,7 +384,7 @@ void updateMPU200Hz() {
 
   // 仅在 PAM8302A 功放硬件上下电 70ms 瞬态屏蔽敲击；持续发声期间 (如烟花连放/流苏沙沙声) 绝不锁死敲击，而是动态抬高门限过滤喇叭微振！
   bool ampPopBusy = (ms - (uint32_t)audio_amp_switch_ms < 70u);
-  bool joyBusy    = (ms - (uint32_t)joy_last_action_ms < 360u);
+  bool joyBusy    = (ms - (uint32_t)joy_last_action_ms < 260u);
   bool tapAllowed = ((imu_test_mode || (app_mode == 0 && nav_state == NAV_IN_SCENE)) &&
                      ms > imu_boot_ready_ms && !ampPopBusy && !joyBusy && ms >= tap_cooldown_until_ms);
 
@@ -433,18 +433,18 @@ void updateMPU200Hz() {
           imu_last_tap_force_ms = ms;
           if (!imu_test_mode) pending_tap_event = 3;
           tap_pending_count = 0;
-          tap_cooldown_until_ms = ms + 280u;
+          tap_cooldown_until_ms = ms + 220u;
         }
       }
     }
-    if (tap_pending_count > 0 && (ms > last_tap_impulse_ms) && (ms - last_tap_impulse_ms >= 305u)) {
+    if (tap_pending_count > 0 && (ms > last_tap_impulse_ms) && (ms - last_tap_impulse_ms >= 255u)) {
       imu_last_tap_ev = tap_pending_count;
       imu_last_tap_ms = ms;
       imu_last_tap_force = tap_burst_force;
       imu_last_tap_force_ms = ms;
       if (!imu_test_mode) pending_tap_event = tap_pending_count;
       tap_pending_count = 0;
-      tap_cooldown_until_ms = ms + 260u;
+      tap_cooldown_until_ms = ms + 190u;
     }
   } else {
     tap_pending_count = 0;
@@ -487,7 +487,7 @@ static inline void sampleUserSw200Hz() {
       }
     }
   }
-  if ((sw_c0_clicks == 1 || sw_c0_clicks == 2) && !sw_stable_down && (now - sw_c0_rel_ms >= 225u)) {
+  if ((sw_c0_clicks == 1 || sw_c0_clicks == 2) && !sw_stable_down && (now - sw_c0_rel_ms >= 195u)) {
     pending_sw_event = sw_c0_clicks;
     sw_c0_clicks = 0;
   }
@@ -507,7 +507,7 @@ void imuTask(void*) {
 
 void startImuTask() {
   if (imuTaskHandle) return;
-  xTaskCreatePinnedToCore(imuTask, "imu_200hz", 3072, nullptr, 3, &imuTaskHandle, 0);
+  xTaskCreatePinnedToCore(imuTask, "imu_200hz", 3072, nullptr, 4, &imuTaskHandle, 0);
 }
 
 

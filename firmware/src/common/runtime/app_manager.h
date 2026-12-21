@@ -63,19 +63,33 @@ void blitAppThumb(uint16_t* dstFb, const uint16_t* thumb, int dstX, int dstY) {
 
 // ===== NVS 设置持久化与 PSRAM 多应用懒加载切换 =====
 void saveDisplayPrefs() {
+  uint8_t curApp = (uint8_t)constrain(active_app_idx, 0, max(0, g_app_count - 1));
   prefs.begin("disp", false);
-  prefs.putUChar("app", (uint8_t)constrain(active_app_idx, 0, max(0, g_app_count - 1)));
-  prefs.putUChar("bri", lcd_brightness);
-  prefs.putUChar("rot", lcd_madctl_idx);
-  prefs.putUChar("pwr", power_save_mode);
-  prefs.putBool("wifi_on", wifi_enabled);
-  prefs.putBool("mut2", audio_muted);
-  prefs.putUChar("vol", audio_volume);
-  prefs.putUChar("vol3", audio_volume);
-  prefs.putBool("dnd", dnd_enabled);
-  prefs.putBool("aslp", auto_sleep_enabled);
-  prefs.putBool("mir", mirror_mode);
+  if (prefs.getUChar("app", 255) != curApp)               prefs.putUChar("app", curApp);
+  if (prefs.getUChar("bri", 255) != lcd_brightness)       prefs.putUChar("bri", lcd_brightness);
+  if (prefs.getUChar("rot", 255) != lcd_madctl_idx)       prefs.putUChar("rot", lcd_madctl_idx);
+  if (prefs.getUChar("pwr", 255) != power_save_mode)      prefs.putUChar("pwr", power_save_mode);
+  if (prefs.getBool("wifi_on", !wifi_enabled) != wifi_enabled) prefs.putBool("wifi_on", wifi_enabled);
+  if (prefs.getBool("mut2", !audio_muted) != audio_muted) prefs.putBool("mut2", audio_muted);
+  if (prefs.getUChar("vol", 255) != audio_volume)         prefs.putUChar("vol", audio_volume);
+  if (prefs.getUChar("vol3", 255) != audio_volume)        prefs.putUChar("vol3", audio_volume);
+  if (prefs.getBool("dnd", !dnd_enabled) != dnd_enabled)  prefs.putBool("dnd", dnd_enabled);
+  if (prefs.getBool("aslp", !auto_sleep_enabled) != auto_sleep_enabled) prefs.putBool("aslp", auto_sleep_enabled);
+  if (prefs.getBool("mir", !mirror_mode) != mirror_mode)  prefs.putBool("mir", mirror_mode);
   prefs.end();
+  nvs_prefs_dirty = false;
+}
+
+inline void markDisplayPrefsDirty() {
+  nvs_prefs_dirty = true;
+  nvs_prefs_dirty_ms = millis();
+}
+
+inline void markAppStateDirty(int idx) {
+  if (idx >= 0 && idx < 32) {
+    nvs_app_dirty_mask |= (1u << idx);
+    nvs_app_dirty_ms = millis();
+  }
 }
 
 static constexpr int MAX_APP_LRU_SLOTS = 32;
@@ -83,18 +97,23 @@ uint32_t app_last_used_seq[MAX_APP_LRU_SLOTS] = {0};
 uint32_t app_lru_seq_counter = 0;
 
 static constexpr size_t MAX_APP_STATE_BYTES = 1024;
+static uint8_t* g_nvs_state_scratch = nullptr;
 
 void saveAppStateToNvs(int idx) {
 #ifdef ARDUINO
   if (!g_apps || idx < 0 || idx >= g_app_count) return;
   const HostAppDesc& slot = g_apps[idx];
   if (!slot.instance || !slot.saveStateFn || !slot.id || !*slot.id) return;
-  uint8_t* buf = (uint8_t*)ps_malloc(MAX_APP_STATE_BYTES * 2);
-  if (!buf) buf = (uint8_t*)malloc(MAX_APP_STATE_BYTES * 2);
-  if (!buf) return;
-  uint8_t* prev = buf + MAX_APP_STATE_BYTES;
+  if (!g_nvs_state_scratch) {
+    g_nvs_state_scratch = (uint8_t*)ps_malloc(MAX_APP_STATE_BYTES * 2);
+    if (!g_nvs_state_scratch) g_nvs_state_scratch = (uint8_t*)malloc(MAX_APP_STATE_BYTES * 2);
+    if (!g_nvs_state_scratch) return;
+  }
+  uint8_t* buf  = g_nvs_state_scratch;
+  uint8_t* prev = g_nvs_state_scratch + MAX_APP_STATE_BYTES;
   size_t len = slot.saveStateFn(slot.instance, buf, MAX_APP_STATE_BYTES);
-  if (len == 0 || len > MAX_APP_STATE_BYTES) { free(buf); return; }
+  if (idx < 32) nvs_app_dirty_mask &= ~(1u << idx);
+  if (len == 0 || len > MAX_APP_STATE_BYTES) return;
 
   prefs.begin("scn", false);
   size_t prevLen = prefs.getBytesLength(slot.id);
@@ -107,9 +126,33 @@ void saveAppStateToNvs(int idx) {
     prefs.putBytes(slot.id, buf, len);
   }
   prefs.end();
-  free(buf);
 #else
   (void)idx;
+#endif
+}
+
+// 后台防抖落盘：交互停顿 >=2.5s 且不在缩放动画期间才写 Flash，每次最多落盘 1 项，杜绝交互瞬时卡顿
+inline void flushPendingNvsSaves(uint32_t now, bool forceNow = false) {
+#ifdef ARDUINO
+  if (!forceNow) {
+    if (nav_state == NAV_ZOOMING_IN || nav_state == NAV_ZOOMING_OUT) return;
+  }
+  if (nvs_prefs_dirty && (forceNow || (uint32_t)(now - nvs_prefs_dirty_ms) >= 2200u)) {
+    saveDisplayPrefs();
+    if (!forceNow) return;
+  }
+  if (nvs_app_dirty_mask != 0u && (forceNow || (uint32_t)(now - nvs_app_dirty_ms) >= 2500u)) {
+    int limit = min(g_app_count, 32);
+    for (int i = 0; i < limit; i++) {
+      if (nvs_app_dirty_mask & (1u << i)) {
+        nvs_app_dirty_mask &= ~(1u << i);
+        saveAppStateToNvs(i);
+        if (!forceNow) return;
+      }
+    }
+  }
+#else
+  (void)now; (void)forceNow;
 #endif
 }
 
@@ -240,12 +283,16 @@ bool switchToApp(int nextIdx, bool persistNow = false, bool showSwitchToast = fa
     if (prev->id && strcmp(prev->id, "fireworks") == 0 && prev->instance && prev->onCommandFn) {
       prev->onCommandFn(prev->instance, "exit", "");
     }
-    saveAppStateToNvs(active_app_idx);
+    if (prev->instance && prev->onCommandFn) {
+      prev->onCommandFn(prev->instance, "flush_kv", "");
+    }
+    markAppStateDirty(active_app_idx);
   }
   HostAppDesc* target = ensureAppInstance(wrapped);
   if (!target) return false;
   active_app_idx = wrapped;
   if (persistNow) saveDisplayPrefs();
+  else markDisplayPrefsDirty();
   if (showSwitchToast) {
     char buf[96];
     snprintf(buf, sizeof(buf), "已切换 %d/%d · %s",

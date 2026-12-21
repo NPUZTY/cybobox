@@ -2569,6 +2569,57 @@ struct BioWorld {
     fishing.animTime = 0.0f;
   }
 
+  void moveHand(float x, float y) {
+    float nx = clampf(x, 16.0f, W_F - 16.0f);
+    float ny = clampf(y, 26.0f, BIO_FLOOR_Y - 6.0f);
+    float dist = hypot2f(nx - hand.x, ny - hand.y);
+    hand.active = true;
+    hand.x = nx;
+    hand.y = ny;
+    if (dist > 7.0f && hand.rippleCooldown <= 0.0f) {
+      pulse(nx, ny, 24.0f);
+      hand.rippleCooldown = 0.22f;
+    }
+    if (hand.caughtFishId == 0 && dist > 3.0f) {
+      for (int i = 0; i < fishCount; i++) {
+        auto& f = fish[i];
+        ProjPt sp = projectSpace(160.0f, f.x, f.y, f.hasManta ? f.mZ : f.z);
+        float gap = hypot2f(sp.x - nx, sp.y - ny);
+        if (gap < 48.0f) {
+          f.fright = fmaxf(f.fright, 0.35f + (1.0f - gap / 48.0f) * 0.45f);
+          f.fleeX = (gap > 0.1f) ? ((sp.x - nx) / gap) : ((f.facing >= 0.0f) ? 1.0f : -1.0f);
+          f.fleeY = (gap > 0.1f) ? ((sp.y - ny) / gap) : 0.0f;
+        }
+      }
+    }
+  }
+
+  bool grabHand() {
+    hand.active = true;
+    hand.grabbing = true;
+    if (findFishById(hand.caughtFishId)) return true;
+    hand.caughtFishId = 0;
+    SimFish* nearest = nullptr;
+    float bestGap = 32.0f;
+    for (int i = 0; i < fishCount; i++) {
+      auto& f = fish[i];
+      if (f.id == fishing.biteFishId) continue;
+      ProjPt sp = projectSpace(160.0f, f.x, f.y, f.hasManta ? f.mZ : f.z);
+      float gap = hypot2f(sp.x - hand.x, sp.y - hand.y);
+      if (gap < bestGap) {
+        bestGap = gap;
+        nearest = &f;
+      }
+    }
+    if (nearest) {
+      hand.caughtFishId = nearest->id;
+      pulse(hand.x, hand.y, 28.0f);
+      return true;
+    }
+    pulse(hand.x, hand.y, 20.0f);
+    return false;
+  }
+
   bool releaseHand() {
     SimFish* f = findFishById(hand.caughtFishId);
     bool had = (f != nullptr);
@@ -2627,10 +2678,19 @@ struct BioWorld {
   void castLine(float x = -1.0f, float targetY = -1.0f) {
     if (fishing.state == F_LANDING) cancelLine();
     stirEntropy();
+    bool hasTapForce = false;
+    float tapForce01 = 0.5f;
+#ifdef ARDUINO
+    uint32_t nowMs = millis();
+    if (HostRuntime::imu_last_tap_force_ms != 0 && (nowMs - HostRuntime::imu_last_tap_force_ms) < 650u) {
+      hasTapForce = true;
+      tapForce01 = clampf(HostRuntime::imu_last_tap_force, 0.05f, 1.0f);
+    }
+#endif
     float rodX = 160.0f, landedX = 160.0f, landedY = 135.0f;
     if (x >= 0.0f) {
       rodX = clampf(x, 24.0f, W_F - 24.0f);
-      float span = 36.0f;
+      float span = 18.0f + tapForce01 * 36.0f;
       landedX = clampf(rodX + between(-span, span), 24.0f, W_F - 24.0f);
       if (targetY >= 0.0f) landedY = clampf(targetY + between(-6.0f, 6.0f), 68.0f, 178.0f);
     } else {
@@ -2638,9 +2698,13 @@ struct BioWorld {
         stirEntropy();
         rodX = between(26.0f, W_F - 26.0f);
         float dir = (rodX < 74.0f) ? 1.0f : ((rodX > W_F - 74.0f) ? -1.0f : ((rand01() < 0.5f) ? -1.0f : 1.0f));
-        float span = between(14.0f, 62.0f);
+        float span = hasTapForce ? (16.0f + tapForce01 * 56.0f) : between(14.0f, 62.0f);
         landedX = clampf(rodX + dir * between(span * 0.45f, span), 24.0f, W_F - 24.0f);
-        landedY = (targetY >= 0.0f) ? clampf(targetY + between(-8.0f, 8.0f), 68.0f, 178.0f) : between(70.0f, 176.0f);
+        landedY = (targetY >= 0.0f)
+          ? clampf(targetY + between(-8.0f, 8.0f), 68.0f, 178.0f)
+          : (hasTapForce
+              ? clampf(mixf(74.0f, 174.0f, tapForce01) + between(-18.0f, 18.0f), 68.0f, 178.0f)
+              : between(70.0f, 176.0f));
         if (hypot2f(landedX - lastCastX, landedY - lastCastY) >= 66.0f && fabsf(landedX - lastCastX) >= 44.0f) break;
       }
     }
@@ -4057,6 +4121,25 @@ struct BioWorld {
           p.moveTo(lureX + 3.0f, 22.0f); p.quadraticCurveTo(lureX + spX * 0.6f, 22.0f - lfY, lureX + spX, 23.0f);
         }, (1.0f - sp) * 0.82f);
       }
+    }
+
+    // Interactive Tool 3: Holographic Hand
+    if (hand.active) {
+      const char* handColor = (hand.caughtFishId != 0) ? "#ffca77" : (hand.grabbing ? "#ff9e76" : "#6ef7ff");
+      float spread = hand.grabbing ? 0.55f : 1.0f;
+      aquaStroke(ctx, handColor, 1.2f, [&](Canvas2D& p) {
+        p.ellipse(hand.x, hand.y + 3.0f, 6.5f * spread + 2.0f, 5.5f, 0.0f, 0.0f, TAU);
+        p.moveTo(hand.x - 4.0f, hand.y + 8.0f); p.lineTo(hand.x - 4.0f, hand.y + 15.0f);
+        p.moveTo(hand.x + 4.0f, hand.y + 8.0f); p.lineTo(hand.x + 4.0f, hand.y + 15.0f);
+        static constexpr float FINGERS[5][2] = {
+          {-7.0f, -5.0f}, {-2.5f, -8.0f}, {2.5f, -8.0f}, {7.0f, -5.0f}, {-10.0f, 1.0f}
+        };
+        for (int i = 0; i < 5; i++) {
+          float fx = FINGERS[i][0], fy = FINGERS[i][1];
+          p.moveTo(hand.x + fx * 0.45f * spread, hand.y);
+          p.lineTo(hand.x + fx * spread, hand.y + fy * (hand.grabbing ? 0.75f : 1.0f));
+        }
+      }, 0.92f);
     }
   }
 };

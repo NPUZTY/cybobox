@@ -102,17 +102,18 @@ static uint8_t voltsToLipoPct(float v) {
 }
 
 static void updateBatteryStatus(uint32_t nowMs, bool forceImmediate = false) {
-  if (!forceImmediate && (nowMs - last_bat_check_ms < 2000u)) return;
+  if (!forceImmediate && (nowMs - last_bat_check_ms < 1000u)) return;
   last_bat_check_ms = nowMs;
 
+  int samples = forceImmediate ? 4 : 1;
   uint32_t batMvSum = 0;
   uint32_t vbusMvSum = 0;
-  for (int i = 0; i < 8; i++) {
+  for (int i = 0; i < samples; i++) {
     batMvSum  += (uint32_t)analogReadMilliVolts(PIN_BAT_ADC);
     vbusMvSum += (uint32_t)analogReadMilliVolts(PIN_VBUS_DET);
   }
-  const float batV  = (batMvSum  / 8.0f) * 2.0f / 1000.0f;
-  const float vbusV = (vbusMvSum / 8.0f) * 2.0f / 1000.0f;
+  const float batV  = ((float)batMvSum  / (float)samples) * 2.0f / 1000.0f;
+  const float vbusV = ((float)vbusMvSum / (float)samples) * 2.0f / 1000.0f;
 
   battery_charging = usb_host_connected || (vbusV >= 3.40f && vbusV <= 5.80f);
 
@@ -375,9 +376,11 @@ void joystickEnter() {
 
   if (nav_state == NAV_HOME_CAROUSEL) {
     if (home_sel_idx < enabled_app_count) {
-      switchToApp(getEnabledAppIdx(home_sel_idx), true, false);
+      switchToApp(getEnabledAppIdx(home_sel_idx), false, false);
+      home_slide_x = 0.0f;
       zoom_t = 0.0f;
       nav_state = NAV_ZOOMING_IN;
+      last_frame_us = micros(); // 防止实例初始化耗时吃掉缩放首帧
       playCue("enter");
     } else {
       pending_wifi_enabled = wifi_enabled;
@@ -395,7 +398,7 @@ void joystickEnter() {
     } else {
       showToast("设置已保存", 1.0f);
     }
-    saveDisplayPrefs();
+    markDisplayPrefsDirty();
     nav_state = NAV_SETTINGS_CAROUSEL;
     playCue("save");
   }
@@ -424,20 +427,22 @@ void joystickBack() {
       if (wasFireworks && g_apps[active_app_idx].instance && g_apps[active_app_idx].onCommandFn) {
         g_apps[active_app_idx].onCommandFn(g_apps[active_app_idx].instance, "exit", "");
       }
-      saveAppStateToNvs(active_app_idx);
+      markAppStateDirty(active_app_idx); // 延迟到缩小动画完成后静默落盘，杜绝退出瞬间卡顿
       zoom_t = 1.0f;
     } else if (wasFireworks && g_apps[active_app_idx].instance && g_apps[active_app_idx].onCommandFn) {
       g_apps[active_app_idx].onCommandFn(g_apps[active_app_idx].instance, "exit", "");
     }
     int ep = findEnabledPos(active_app_idx);
     home_sel_idx = (ep >= 0) ? ep : 0;
+    home_slide_x = 0.0f;
     nav_state = NAV_ZOOMING_OUT;
+    last_frame_us = micros(); // 防止定格截图耗时吃掉缩小首帧
     if (!wasFireworks) playCue("back");
   } else if (nav_state == NAV_SETTINGS_EDIT) {
     if (settings_card_idx == 1 && pending_wifi_enabled != wifi_enabled) {
       setWiFiEnabled(pending_wifi_enabled);
     }
-    saveDisplayPrefs();
+    markDisplayPrefsDirty();
     nav_state = NAV_SETTINGS_CAROUSEL;
     playCue("back");
     showToast("设置已保存", 1.0f);
@@ -481,9 +486,11 @@ void loopMultiApp() {
   setAmbientScene(cur->id, (app_mode == 0 && (nav_state == NAV_IN_SCENE || nav_state == NAV_ZOOMING_IN)));
 
   uint32_t now = millis();
-  // 每 15 秒静默检查并持久化当前场景状态与时间基准（仅内容变化/间隔满 5 分钟才写 NVS，零 Flash 损耗）
+  // 后台防抖持久化（交互静默 >=2.5s 且不在缩放动画中才落盘，彻底消除交互写 Flash 卡顿）
+  flushPendingNvsSaves(now);
+  // 每 15 秒静默检查并持久化当前场景状态与时间基准（仅非交互期才写 NVS，零 Flash 损耗）
   static uint32_t last_autosave_ms = 0;
-  if (now - last_autosave_ms >= 15000u) {
+  if (now - last_autosave_ms >= 15000u && (now - last_user_activity_ms) >= 3000u) {
     last_autosave_ms = now;
     if (nav_state == NAV_IN_SCENE) {
       saveAppStateToNvs(active_app_idx);
@@ -578,19 +585,19 @@ void loopMultiApp() {
           cur->onKnockFn(cur->instance);
           playSceneActionCue(cur, "knock");
           showAppActionToast(cur, cur->knockTip);
-          saveAppStateToNvs(active_app_idx);
+          markAppStateDirty(active_app_idx);
         } else if (tapEv == 2) {
           cur->onPrimaryFn(cur->instance);
           playSceneActionCue(cur, "primary");
           showAppActionToast(cur, cur->primaryTip);
-          saveAppStateToNvs(active_app_idx);
+          markAppStateDirty(active_app_idx);
         } else if (tapEv >= 3) {
           // 猫咪应用已取消三击交互，不执行动作也不出声
           if (!(cur && cur->id && strcmp(cur->id, "cat") == 0)) {
             cur->onSecondaryFn(cur->instance);
             playSceneActionCue(cur, "secondary");
             showAppActionToast(cur, cur->secondTip);
-            saveAppStateToNvs(active_app_idx);
+            markAppStateDirty(active_app_idx);
           }
         }
       } else if (nav_state == NAV_HOME_CAROUSEL || nav_state == NAV_SETTINGS_CAROUSEL || nav_state == NAV_SETTINGS_EDIT) {
@@ -671,7 +678,7 @@ void loopMultiApp() {
             playSceneActionCue(cur, "primary");
             showAppActionToast(cur, cur->primaryTip);
           }
-          saveAppStateToNvs(active_app_idx);
+          markAppStateDirty(active_app_idx);
         } else if (clicks == 2) {
           if (isFw) {
             cur->onPrimaryFn(cur->instance);
@@ -683,7 +690,7 @@ void loopMultiApp() {
             playSceneActionCue(cur, "secondary");
             showAppActionToast(cur, cur->secondTip);
           }
-          saveAppStateToNvs(active_app_idx);
+          markAppStateDirty(active_app_idx);
         } else if (!isCat) {
           // 物理按键三击：fireworks/bikini 触发 secondary；其余应用触发 knock，避免与双击重复
           if (isFw || isBik) {
@@ -695,7 +702,7 @@ void loopMultiApp() {
             playSceneActionCue(cur, "knock");
             showAppActionToast(cur, cur->knockTip);
           }
-          saveAppStateToNvs(active_app_idx);
+          markAppStateDirty(active_app_idx);
         }
       } else {
         if (clicks == 1) {
@@ -741,7 +748,7 @@ void loopMultiApp() {
             scene_back_armed_ms = now;
             if (isActiveAppLua && cur->onCommandFn) {
               cur->onCommandFn(cur->instance, "tilt_back", "");
-              saveAppStateToNvs(active_app_idx);
+              markAppStateDirty(active_app_idx);
             }
           }
         } else {
@@ -780,7 +787,7 @@ void loopMultiApp() {
         // 全屏场景内左右倾切换鱼缸生态/烟花城市/风洞车型/照片/待办项/Lua四向操作（含同名热覆盖 Lua）
         if (cur->onCommandFn) {
           cur->onCommandFn(cur->instance, (stableDir == JOY_DIR_RIGHT) ? "tilt_right" : "tilt_left", "");
-          saveAppStateToNvs(active_app_idx);
+          markAppStateDirty(active_app_idx);
         }
         if (!isActiveAppLua) playSceneActionCue(cur, "tilt");
       } else if (app_mode == 0 && nav_state == NAV_IN_SCENE && zoom_t >= 0.99f &&
@@ -790,7 +797,7 @@ void loopMultiApp() {
         // 待办场景前倾完成当前待办；电子相册前倾切换下一张照片；Lua 动态应用（含同名热覆盖 Lua）前倾触发交互
         if (cur->onCommandFn) {
           cur->onCommandFn(cur->instance, "tilt_fwd", "");
-          saveAppStateToNvs(active_app_idx);
+          markAppStateDirty(active_app_idx);
         }
       }
     }
@@ -872,15 +879,15 @@ void loopMultiApp() {
       return;
     }
 
-    // 推进平滑放大 / 缩小动画
+    // 推进平滑放大 / 缩小动画（单帧步进钳位 <=0.035s，彻底杜绝首帧跳格）
     if (nav_state == NAV_ZOOMING_IN) {
-      zoom_t += sim_dt / 0.28f;
+      zoom_t += fminf(sim_dt, 0.035f) / 0.24f;
       if (zoom_t >= 1.0f) {
         zoom_t = 1.0f;
         nav_state = NAV_IN_SCENE;
       }
     } else if (nav_state == NAV_ZOOMING_OUT) {
-      zoom_t -= sim_dt / 0.26f;
+      zoom_t -= fminf(sim_dt, 0.035f) / 0.22f;
       if (zoom_t <= 0.0f) {
         zoom_t = 0.0f;
         nav_state = NAV_HOME_CAROUSEL;
@@ -926,17 +933,27 @@ void loopMultiApp() {
       sst.phaseSec = in.uptimeSec;
       drawSettingsCarouselScreen(canvas, sst);
     } else {
-      // 主桌面轮盘：直接贴 PSRAM 静态定格缩略图 (<0.5ms，锁满 48FPS 极度丝滑！)
-      // 缩放过渡态 / 全屏场景态：从定格状态唤醒并实时运行完整 3D 动画！
+      // 主桌面轮盘与进出缩放过渡态：优先使用 PSRAM 缩略图 + Q16 极速缩放 (<1.5ms，锁满 60FPS 极度丝滑！)
+      // 全屏场景态：实时运行完整 3D 动画！
       bool isHomeSettingsCard = (nav_state == NAV_HOME_CAROUSEL && home_sel_idx >= enabled_app_count);
       bool usedThumbCache = false;
+      float zoomCurScale = 1.0f;
+      if (nav_state != NAV_IN_SCENE) {
+        float u = Holo3D::clampf(zoom_t, 0.0f, 1.0f);
+        float eased = 1.0f - (1.0f - u) * (1.0f - u) * (1.0f - u);
+        zoomCurScale = HOME_PREVIEW_SCALE + (1.0f - HOME_PREVIEW_SCALE) * eased;
+      }
       if (!isHomeSettingsCard && cur) {
-        if (nav_state == NAV_HOME_CAROUSEL && active_app_idx >= 0 && active_app_idx < MAX_THUMB_SLOTS && app_thumb_valid[active_app_idx]) {
+        bool hasValidThumb = (active_app_idx >= 0 && active_app_idx < MAX_THUMB_SLOTS && app_thumb_valid[active_app_idx]);
+        if (nav_state == NAV_HOME_CAROUSEL && hasValidThumb) {
           home_slide_x *= expf(-sim_dt * 18.0f);
           if (fabsf(home_slide_x) < 0.25f) home_slide_x = 0.0f;
           int tx = (int)roundf(ZOOM_PIVOT_X * (1.0f - HOME_PREVIEW_SCALE) + home_slide_x);
           int ty = (int)roundf(ZOOM_PIVOT_Y * (1.0f - HOME_PREVIEW_SCALE));
           blitAppThumb(work_fb, app_thumbs[active_app_idx], tx, ty);
+          usedThumbCache = true;
+        } else if ((nav_state == NAV_ZOOMING_IN || nav_state == NAV_ZOOMING_OUT) && hasValidThumb) {
+          blitScaledThumbToFb(work_fb, app_thumbs[active_app_idx], THUMB_W, THUMB_H, zoomCurScale);
           usedThumbCache = true;
         } else {
           bool isCurLua = false;
@@ -1012,7 +1029,7 @@ void loopMultiApp() {
         hst.batteryCharging = battery_charging;
         hst.batteryPct = battery_pct;
         hst.ipStr = ip_str.c_str();
-        hst.slideOffsetX = home_slide_x;
+        hst.slideOffsetX = (nav_state == NAV_HOME_CAROUSEL) ? home_slide_x : 0.0f;
         hst.thumbBlitted = usedThumbCache;
         drawHomeCarouselOverlay(canvas, work_fb, hst);
       }

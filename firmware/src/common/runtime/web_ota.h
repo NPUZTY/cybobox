@@ -1139,10 +1139,15 @@ inline String buildLuaListJson() {
         if (f) { sz = f.size(); f.close(); }
       }
     }
+    bool diagOk = true;
+    char diagErr[192] = {0};
+    getLuaSlotDiag(i, diagOk, diagErr, sizeof(diagErr));
     out += "{\"idx\":" + String(i) +
            ",\"id\":\"" + jsonEscWifi(String(aid)) + "\"" +
            ",\"ver\":\"" + jsonEscWifi(String(getLuaAppVersion(aid))) + "\"" +
            ",\"override\":" + String(isOv ? "true" : "false") +
+           ",\"loadedOk\":" + String(diagOk ? "true" : "false") +
+           ",\"lastErr\":\"" + jsonEscWifi(String(diagErr)) + "\"" +
            ",\"name\":\"" + jsonEscWifi(String(g_apps[i].name ? g_apps[i].name : aid)) + "\"" +
            ",\"shortName\":\"" + jsonEscWifi(String(g_apps[i].shortName ? g_apps[i].shortName : aid)) + "\"" +
            ",\"pTip\":\"" + jsonEscWifi(String(g_apps[i].primaryTip ? g_apps[i].primaryTip : "")) + "\"" +
@@ -1481,7 +1486,7 @@ inline void handleSerialCommandLine(const String& buf) {
     Serial.println("@BOOT_SPLASH:OK");
     Serial.flush();
   } else if (buf == "SYS_INFO") {
-    HostAppDesc* cur = activeApp();
+    HostAppDesc* cur = (g_apps && active_app_idx >= 0 && active_app_idx < g_app_count) ? &g_apps[active_app_idx] : nullptr;
     Serial.printf("@SYS_INFO:{\"ver\":\"%s\",\"appId\":\"%s\",\"appCount\":%d,\"fps\":%.1f,\"renderMs\":%.2f,\"freeDRAM\":%u,\"freePSRAM\":%u}\n",
                   CYBER_APP_VERSION,
                   (cur && cur->id) ? cur->id : CYBER_APP_ID,
@@ -1611,7 +1616,8 @@ inline void registerWebAndOtaRoutes() {
 #ifdef CYBER_BATTERY_ECO
     ecoTouchWiFi();
 #endif
-    HostAppDesc* cur = activeApp();
+    // 零副作用只读元数据：避免网页轮询在主轮盘翻页时强行实例化未打开的悬停应用！
+    HostAppDesc* cur = (g_apps && active_app_idx >= 0 && active_app_idx < g_app_count) ? &g_apps[active_app_idx] : nullptr;
     static String out;
     out = "";
     out.reserve(1024);
@@ -1673,13 +1679,15 @@ inline void registerWebAndOtaRoutes() {
     for (int i = 0; i < g_app_count; i++) {
       if (i > 0) out += ",";
       const char* aid = g_apps[i].id ? g_apps[i].id : "";
-      bool isLua = (strncmp(aid, "lua_", 4) == 0);
-      char itemBuf[192];
-      snprintf(itemBuf, sizeof(itemBuf), "{\"idx\":%d,\"id\":\"%s\",\"name\":\"%s\",\"enabled\":%s,\"lua\":%s}",
+      bool isOv = (i < g_builtin_app_count) ? isBuiltinOverridden(i) : false;
+      bool isLua = isOv || (strncmp(aid, "lua_", 4) == 0);
+      char itemBuf[224];
+      snprintf(itemBuf, sizeof(itemBuf), "{\"idx\":%d,\"id\":\"%s\",\"name\":\"%s\",\"enabled\":%s,\"lua\":%s,\"override\":%s}",
                i, aid,
                g_apps[i].shortName ? g_apps[i].shortName : (g_apps[i].name ? g_apps[i].name : ""),
                isAppEnabled(i) ? "true" : "false",
-               isLua ? "true" : "false");
+               isLua ? "true" : "false",
+               isOv ? "true" : "false");
       out += itemBuf;
     }
     out += "]}";
@@ -1860,7 +1868,7 @@ inline void registerWebAndOtaRoutes() {
         cur->onPrimaryFn(cur->instance);
         playSceneActionCue(cur, "primary");
         showAppActionToast(cur, cur->primaryTip);
-        saveAppStateToNvs(active_app_idx);
+        markAppStateDirty(active_app_idx);
       }
     } else if (cmd == "secondary") {
       if (cur) {
@@ -1868,7 +1876,7 @@ inline void registerWebAndOtaRoutes() {
         cur->onSecondaryFn(cur->instance);
         playSceneActionCue(cur, "secondary");
         showAppActionToast(cur, cur->secondTip);
-        saveAppStateToNvs(active_app_idx);
+        markAppStateDirty(active_app_idx);
       }
     } else if (cmd == "knock") {
       if (cur) {
@@ -1876,14 +1884,14 @@ inline void registerWebAndOtaRoutes() {
         cur->onKnockFn(cur->instance);
         playSceneActionCue(cur, "knock");
         showAppActionToast(cur, cur->knockTip);
-        saveAppStateToNvs(active_app_idx);
+        markAppStateDirty(active_app_idx);
       }
     } else if (cmd == "hud" || cmd == "mode") {
       app_mode = (app_mode == 0) ? 1 : 0;
       playCue("mode");
     } else if (cmd == "mirror") {
       mirror_mode = !mirror_mode;
-      saveDisplayPrefs();
+      markDisplayPrefsDirty();
     } else if (cmd == "joy") {
       if (val == "left") {
         pushJoyEvent(JOY_DIR_LEFT);
@@ -1905,7 +1913,7 @@ inline void registerWebAndOtaRoutes() {
             cur->onPrimaryFn(cur->instance);
             playSceneActionCue(cur, "primary");
           }
-          saveAppStateToNvs(active_app_idx);
+          markAppStateDirty(active_app_idx);
         } else {
           pushJoyEvent(JOY_DIR_FWD);
         }

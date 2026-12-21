@@ -24,7 +24,7 @@ static constexpr int PIN_VBUS_DET  = 5;   // 主机 R2.2: VBUS 经 R22/R23 (100k
 
 static constexpr uint8_t MPU6050_ADDR = 0x68;
 
-static const char* AP_SSID   = "CyberAquarium-OTA";
+static const char* AP_SSID   = "cybobox";
 static const char* AP_PASS   = "12345678";
 static const char* MDNS_HOST = "cyber-aquarium";
 
@@ -59,11 +59,17 @@ WebServer server(80);
 Preferences prefs;
 
 // ===== 运行时导航层级、多应用与硬件设置状态 =====
-int app_mode = 0;                            // 0 = 全息主界面/场景, 1 = 硬件详情页 HUD
-NavState nav_state = NAV_HOME_CAROUSEL;      // 开机默认展示全息动态预览主轮盘!
+volatile int app_mode = 0;                   // 0 = 全息主界面/场景, 1 = 硬件详情页 HUD (Core 0/1 共享)
+volatile NavState nav_state = NAV_HOME_CAROUSEL; // 开机默认展示全息动态预览主轮盘 (Core 0/1 共享)
 int home_sel_idx = 0;                        // 0..g_app_count (g_app_count 为「系统设置」卡)
 int settings_card_idx = 0;                   // 0:亮度, 1:Wi-Fi, 2:省电, 3:交互音效
 float zoom_t = 0.0f;                         // 0.0 (0.54x 缩略卡) <-> 1.0 (1.00x 全屏)
+
+// ===== 异步防抖 NVS/FFat 持久化脏标记（交互当下绝不写 Flash，零双核卡顿！） =====
+bool     nvs_prefs_dirty = false;
+uint32_t nvs_prefs_dirty_ms = 0;
+uint32_t nvs_app_dirty_mask = 0;
+uint32_t nvs_app_dirty_ms = 0;
 
 uint8_t lcd_madctl_idx = 0;                  // 出厂默认 0 = 0x60 (标准正像显示!)
 uint8_t lcd_brightness = 80;                 // 用户设定亮度 10..100%
