@@ -8,7 +8,7 @@
 
 *66 × 46 × 46 mm 大尺寸光学半透分光棱镜 · 纯黑悬浮全息 3D 画面 · 轻倾与轻敲零门槛把玩*
 
-[⚡ 3步免环境刷机](./firmware/FLASH_GUIDE.md) · [💻 源码编译与 Lua 秒推开发](./firmware/DEV_AND_LUA_GUIDE.md) · [🛠️ 手焊避坑指南](./docs/SOLDERING_GUIDE.md) · [📦 组装说明](./docs/ASSEMBLY_GUIDE.md) · [📖 使用说明书](./docs/USER_MANUAL.md)
+[⚡ 3步免环境刷机](./firmware/FLASH_GUIDE.md) · [💻 自制应用与上传教程](./firmware/DEV_AND_LUA_GUIDE.md) · [🧩 社区应用工坊](./community_apps/README.md) · [🛠️ 手焊避坑指南](./docs/SOLDERING_GUIDE.md) · [📦 组装说明](./docs/ASSEMBLY_GUIDE.md) · [📖 使用说明书](./docs/USER_MANUAL.md)
 
 </div>
 
@@ -51,10 +51,21 @@
 2. 用电脑 Chrome 或 Edge 打开乐鑫官方刷机网页：**https://espressif.github.io/esptool-js/**
 3. Type-C 连上主板 → 点 `Connect` → **Flash Address 填 `0x0`** → 选择该 `.bin` 文件 → 点 `Program` 刷完即亮！（详见 [`firmware/FLASH_GUIDE.md`](./firmware/FLASH_GUIDE.md)）
 
-### 2. 想自己改代码、写新全息画面？
-- **0.8 秒秒推 Lua 脚本（最爽快）**：刷好固件后无需任何编译环境，直接修改示例 [`firmware/src/examples/hello_cube.lua`](./firmware/src/examples/hello_cube.lua)，在手机网页控制台粘贴保存、或终端运行 `./firmware/src/push-lua.sh hello_cube.lua` 即可实时上屏！
-- **Arduino 编译烧录完整 C++ 源码**：用 Arduino IDE 直接打开 [`firmware/src/cybobox_open/cybobox_open.ino`](./firmware/src/cybobox_open/cybobox_open.ino)（开发板选 `ESP32S3 Dev Module`，开启 `16MB Flash` + `OPI PSRAM`）即可一键编译上传！
-- 📖 完整 API 与编译配置教程请看：**[`firmware/DEV_AND_LUA_GUIDE.md`](./firmware/DEV_AND_LUA_GUIDE.md)**
+### 2. 想自己做新全息应用并上传到盒子？（成品机 & DIY 板通用！）
+
+不管你手里是 **商业成品整机** 还是 **自己焊的开源固件板子**，底层都已经跑着 **Lua 5.4 虚拟机 + Holo3D 全息渲染引擎**，同时完整开放 **C++ `SceneBase` 底层框架**：
+
+1. **路线 A · 免装任何编译软件，0.2 秒无线上传 `.lua` 应用（最推荐）**
+   - 手机或电脑连上盒子同一个 Wi-Fi 打开 **`http://cyber-aquarium.local/`**（未配网可直连盒子热点 `cybobox` 打开 `http://192.168.4.1/`）→ 点击顶部 **「🛠️ Lua工坊」** → 导入 `.lua` 文件（如 [`community_apps/lua_solar_orrery.lua`](./community_apps/lua_solar_orrery.lua)）或直接写代码 → 点击 **「⚡ 保存并秒级热刷新上机」**！
+   - 无需重启、不会冲掉原有存档，新应用自动掉电保存在盒子里，并在主菜单自动生成一张 **3D 动态预览卡片**。
+   - 用电脑 VSCode 写代码时，也可以插上 Type-C 线运行 `./firmware/src/push-lua.sh my_app.lua` **0.8 秒串口直传上屏**。
+   - **零代码也能玩**：教程内附带校准好的 **AI 一键生成提示词（Prompt）**，复制给 DeepSeek / Claude / ChatGPT 就能直接生成可上屏的全息 3D 应用！
+2. **路线 B · 基于开源 C++ 底层 `SceneBase` 开发原生应用并上传固件**
+   - 在 [`firmware/src/apps/`](./firmware/src/apps/) 下新建头文件继承 `SceneBase`，在 [`cybobox_open.ino`](./firmware/src/cybobox_open/cybobox_open.ino) 的 `APPS[]` 注册一行，即可用 **Arduino IDE 2.x** 或 `./firmware/src/build.sh` 编译打包 `.bin`，并通过盒子网页后台 **「📶 网络 → 无线烧录固件 (OTA)」** 或 Type-C 刷入。
+3. **路线 C · 把你的应用上传分享到 GitHub 社区**
+   - 在盒子网页工坊点 **`📤 导出 .lua`**，提交 Pull Request 到本仓库 **[`community_apps/`](./community_apps/)** 目录，全网玩家即可下载导入你的作品！
+
+👉 **手把手完整开发、上传与 AI 生成教程请看：[`firmware/DEV_AND_LUA_GUIDE.md`](./firmware/DEV_AND_LUA_GUIDE.md)**
 
 ---
 
@@ -85,7 +96,8 @@
 | [`hardware/reference/`](./hardware/reference/) | 主板正反面丝印位号图与 3D 实物渲染参考图 |
 | [`firmware/cybobox-open-3in1-v1.2.0.bin`](./firmware/cybobox-open-3in1-v1.2.0.bin) | **预编译好的开源 3合1 + Lua 引擎一体化固件**（起始地址 `0x0`） |
 | [`firmware/src/`](./firmware/src/) | **完整 C++ 底层框架、Lua 5.4 引擎与 3 款开源主题源码**（支持 Arduino 直接编译） |
-| [`firmware/DEV_AND_LUA_GUIDE.md`](./firmware/DEV_AND_LUA_GUIDE.md) | **Arduino 编译烧录教程 & Lua 全息 3D 接口开发手册** |
+| [`firmware/DEV_AND_LUA_GUIDE.md`](./firmware/DEV_AND_LUA_GUIDE.md) | **自定义全息应用开发、无线上传、AI 生成模板 & C++ 原生编译完整教程** |
+| [`community_apps/`](./community_apps/) | **社区全息 `.lua` 应用工坊**（下载即用示例 + 玩家 PR 投稿目录） |
 
 ---
 
