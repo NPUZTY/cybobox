@@ -165,9 +165,16 @@ input[type=range]{width:100%;height:10px;accent-color:var(--cyan);margin:10px 0 
   </div>
 
   <div class="card" id="luaWorkshopCard">
-    <div class="hdr">
+    <div class="hdr" style="flex-wrap:wrap;gap:6px">
       <div style="font-size:14px;color:var(--cyan);font-weight:600">🛠️ Lua 在线热更工坊 (0.2 秒实时刷新主机屏幕)</div>
-      <button class="bg" style="min-height:32px;padding:4px 10px;font-size:12px" onclick="newLuaTemplate()">＋ 新建模板</button>
+      <div style="display:flex;gap:6px;flex-wrap:wrap">
+        <button class="bg" style="min-height:30px;padding:4px 9px;font-size:11.5px;color:#ffd166;border-color:#665222" onclick="copyLuaAiPrompt()">🤖 复制 AI 提示词</button>
+        <button class="bg" style="min-height:30px;padding:4px 9px;font-size:11.5px" onclick="newLuaTemplate()">＋ 新建模板</button>
+      </div>
+    </div>
+    <div style="font-size:11.5px;color:var(--muted);margin-top:5px;line-height:1.45">
+      📖 开源仓库与 SDK 文档：<a href="https://github.com/NPUZTY/cybobox" target="_blank" rel="noopener" style="color:var(--cyan);text-decoration:underline">github.com/NPUZTY/cybobox</a>
+      · <a href="https://raw.githubusercontent.com/NPUZTY/cybobox/main/llms.txt" target="_blank" rel="noopener" style="color:#ffd166;text-decoration:underline">AI 速查规范 (llms.txt)</a>
     </div>
     <div style="margin-top:8px">
       <select id="luaTargetSel" onchange="selectLuaTarget(this.value)" style="margin:0;border-color:#265b78">
@@ -690,14 +697,49 @@ function step(dt)
 end
 
 function render(inp)
-  gfx.clear()
-  holo.camera(inp.yaw * 0.7 + inp.roll * 0.8, 16 + inp.pitch * 0.7, 0, 360, 320)
+  gfx.clear("#000000")
+  holo.camera(inp.roll * 0.85, 16 + inp.pitch * 0.7, 0, 360, 320)
   local s = 1.0 + pulse * 0.2
   holo.box3d(0, 0, 0, 56*s, 56*s, 56*s, spin*0.6, spin, 15, "#061624", "#1d7aa6", "#4ef7ff", 0.92)
   holo.ring3d(0, 0, 0, 68*s, 68*s, 22, -spin*0.5, -14, "#ffd166", 1.3, 0.85)
   holo.flush()
 end`
   },scroll);
+}
+const CYBOBOX_AI_PROMPT=`请帮我为开源硬件「Cybobox 赛博盒子」（GitHub: https://github.com/NPUZTY/cybobox ，AI规范: https://raw.githubusercontent.com/NPUZTY/cybobox/main/llms.txt ，ESP32-S3 + 320x240 全息分光棱镜）编写单文件 Lua 5.4 应用。
+严格遵守以下真实固件 SDK 规范（严禁编造未列出函数或错位布尔参数）：
+1. 文件头 6 行注释：
+-- @id: lua_app_name
+-- @short: 四字简称
+-- @name: 应用完整名称
+-- @ktip: 1敲提示
+-- @ptip: 单击/2敲提示
+-- @stip: 双击/3敲提示
+2. 屏幕 W=320, H=240；每帧必须 gfx.clear("#000000") 纯黑背景，严禁铺大面积白底/亮底。
+3. 钩子：init() / step(dt, inp) / render(inp) / on_knock() / on_primary() / on_secondary() / on_tilt(dir)，inp 含 t,dt,pitch,roll,yaw,energy,unix,year,month,day,hour,minute,second,thumbnail。
+4. 2D 精密画布与静态帧缓存（做 K 线/时钟/看板推荐高级纯二维瑞士网格排版，无需花哨晃动）：
+- gfx.autoClear(false), gfx.bgCache(intKey)->hitBool, gfx.bgSave(intKey)
+- gfx.line(x1,y1,x2,y2,hex,lw,alpha), gfx.dash(onPx,offPx) [传两个数字，恢复实线传 0,0]
+- gfx.rect(x,y,w,h,fillBool,hex,alpha) [第5参是fillBool]
+- gfx.roundRect(x,y,w,h,r,fillBool,hex,alpha) [第6参是fillBool]
+- gfx.circle(x,y,r,fillBool,hex,lw,alpha) [第4参fillBool, 第6参lw, 第7参alpha]
+- gfx.beginPath()/moveTo/lineTo/quadTo/bezierTo/closePath(), gfx.strokeStyle(hex)/fillStyle(hex)/lineWidth(w)/alpha(a)/stroke()/fill()
+- gfx.text(str,x,y,size,align,hex,alpha,maxW,baseline,boldOrFont) [boldOrFont支持 true / "monospace" / "bold monospace"], gfx.measureText(str,size)
+5. 3D 全息体积队列：holo.camera(yaw,pitch,roll,focal,dist,cx,cy), holo.box3d(cx,cy,cz,wx,wy,wz,rx,ry,rz,shade,light,edge,edgeA), holo.orb3d, holo.ring3d, holo.loft, holo.tube, holo.poly3d, holo.polyline3d, holo.line3d, holo.dot3d, holo.pool, holo.project(x,y,z), holo.flush() [必调]。(注：MPU6050无磁力计，严禁 inp.yaw-初始值，只积分角速度增量 dYaw 并停手回中)
+6. 异步联网与省电：net.http_get(url,ttlSec)->body,status,loading (url<224字符，非阻塞), net.json_get(json,path,def), net.weather(), kv.get/set, sfx.play("knock"|"enter"|"switch"|"warp"), sfx.tone("sine"|"triangle",ms,f1,f2,amp), sys.fps(targetFps) [静态2D设4省电，3D设0满帧]。
+
+我想做的应用是：【在此填写创意，如：高级纯二维实时黄金/比特币K线盘口 / 极简番茄钟 / 3D全息八音盒】`;
+function copyLuaAiPrompt(){
+  const m=document.getElementById('luaMsg');
+  const okTip=()=>{m.style.color='var(--green)';m.textContent='🤖 已复制 AI 提示词（含 GitHub 开源规范链接）！直接粘贴给 DeepSeek / 豆包 / ChatGPT 即可生成 .lua 代码。';};
+  if(navigator.clipboard&&window.isSecureContext){
+    navigator.clipboard.writeText(CYBOBOX_AI_PROMPT).then(okTip);return;
+  }
+  const ta=document.createElement('textarea');
+  ta.value=CYBOBOX_AI_PROMPT;ta.style.position='fixed';ta.style.opacity='0';
+  document.body.appendChild(ta);ta.focus();ta.select();
+  try{document.execCommand('copy');okTip();}catch(e){m.style.color='var(--amber)';m.textContent='请访问 https://github.com/NPUZTY/cybobox 复制 AI 提示词';}
+  document.body.removeChild(ta);
 }
 function exportLuaFile(){
   const id=(document.getElementById('luaId').value.trim()||'lua_custom');

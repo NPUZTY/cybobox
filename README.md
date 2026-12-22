@@ -8,7 +8,7 @@
 
 *66 × 46 × 46 mm 大尺寸光学半透分光棱镜 · 纯黑悬浮全息 3D 画面 · 轻倾与轻敲零门槛把玩*
 
-[⚡ 3步免环境刷机](./firmware/FLASH_GUIDE.md) · [💻 自制应用与上传教程](./firmware/DEV_AND_LUA_GUIDE.md) · [🧩 社区应用工坊](./community_apps/README.md) · [🛠️ 手焊避坑指南](./docs/SOLDERING_GUIDE.md) · [📦 组装说明](./docs/ASSEMBLY_GUIDE.md) · [📖 使用说明书](./docs/USER_MANUAL.md)
+[⚡ 3步免环境刷机](./firmware/FLASH_GUIDE.md) · [💻 自制应用与上传教程](./firmware/DEV_AND_LUA_GUIDE.md) · [🤖 AI规范(llms.txt)](./llms.txt) · [🧩 社区应用工坊](./community_apps/README.md) · [🛠️ 手焊避坑指南](./docs/SOLDERING_GUIDE.md) · [📦 组装说明](./docs/ASSEMBLY_GUIDE.md) · [📖 使用说明书](./docs/USER_MANUAL.md)
 
 </div>
 
@@ -97,6 +97,7 @@
 | [`firmware/cybobox-open-3in1-v1.2.0.bin`](./firmware/cybobox-open-3in1-v1.2.0.bin) | **预编译好的开源 3合1 + Lua 引擎一体化固件**（起始地址 `0x0`） |
 | [`firmware/src/`](./firmware/src/) | **完整 C++ 底层框架、Lua 5.4 引擎与 3 款开源主题源码**（支持 Arduino 直接编译） |
 | [`firmware/DEV_AND_LUA_GUIDE.md`](./firmware/DEV_AND_LUA_GUIDE.md) | **自定义全息应用开发、无线上传、AI 生成模板 & C++ 原生编译完整教程** |
+| [`llms.txt`](./llms.txt) | **AI 大模型专用单页 SDK 速查规范**（把此链接丢给 DeepSeek / ChatGPT / Claude / 豆包即可零报错生成 `.lua` 应用） |
 | [`community_apps/`](./community_apps/) | **社区全息 `.lua` 应用工坊**（下载即用示例 + 玩家 PR 投稿目录） |
 
 ---

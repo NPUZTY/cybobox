@@ -1,0 +1,119 @@
+# Cybobox (赛博盒子 / 赛博鱼缸) — Lua 5.4 App SDK Specification for LLMs
+
+> Official Open-Source Repository: https://github.com/NPUZTY/cybobox
+> Full Developer Tutorial: https://github.com/NPUZTY/cybobox/blob/main/firmware/DEV_AND_LUA_GUIDE.md
+> Community Apps Examples: https://github.com/NPUZTY/cybobox/tree/main/community_apps
+
+Use this single-file specification to generate zero-error, immediately runnable `.lua` applications for **Cybobox** (ESP32-S3 N16R8 + `320x240` ST7789 IPS LCD + 1:1 optical beam-splitter prism + 6-axis MPU6050 IMU + I2S audio + Wi-Fi).
+Apps support **both** crisp high-end **2D OLED dashboards** (financial K-lines, clocks, timers, transit/weather boards) and volumetric **Holo3D scenes** (3D games, space/eco simulations).
+
+---
+
+## 1. Mandatory File Header & Optical Rules
+
+1. Every `.lua` file MUST begin with these 6 metadata comment lines:
+```lua
+-- @id: lua_app_name
+-- @short: 四字简称
+-- @name: 应用完整名称 · 副标题
+-- @ktip: 1敲提示词
+-- @ptip: 单击/2敲提示词
+-- @stip: 双击/3敲提示词
+```
+   - `@id`: lowercase letters, digits, underscore (`lua_*` for standalone apps; builtin IDs `aquarium`, `nixie`, `flora` hot-override builtin slots).
+2. **Screen Globals**: `W = 320`, `H = 240`.
+3. **Pure Black Background Rule (`#000000`)**: The optical beam-splitter prism makes `#000000` completely transparent in air and bright colors float seamlessly. Always clear background with `gfx.clear("#000000")`; never fill full-screen white/bright backgrounds.
+4. **Lua 5.4 Environment**: `LUA_32BITS` (32-bit signed integers & 32-bit floats). Max source size `160 KB`; per-app PSRAM heap `1.5 MB`; default instruction budget `360,000` insns/frame (adjustable via `sys.budget(maxInsns)` up to `800,000`).
+
+---
+
+## 2. Lifecycle & Input Hooks
+
+```lua
+function init() end                  -- Called once on load
+function step(dt, inp) end           -- Logic tick (dt clamped 0.001..0.1s)
+function render(inp) end             -- Frame render onto 320x240 framebuffer
+function on_knock() end              -- Finger 1-tap on shell
+function on_primary() end            -- Physical button single-click OR finger 2-tap
+function on_secondary() end          -- Physical button double-click OR finger 3-tap
+function on_tilt(dir) end            -- Discrete tilt: -1 (left), 1 (right), 2 (forward), -2 (back)
+function on_command(cmd, val) end    -- Optional custom/system commands ("flush_kv", "exit", etc.)
+function on_config_get() end         -- Optional: return JSON string for /api/app/config?id=<id>
+function on_config_set(act, pay) end -- Optional: handle POST /api/app/config
+```
+
+`inp` table fields passed to `step(dt, inp)` and `render(inp)`:
+- Time: `inp.t` (uptime sec), `inp.dt` (frame sec), `inp.unix` (epoch sec), `inp.year`, `inp.month`, `inp.day`, `inp.wday`, `inp.hour`, `inp.minute`, `inp.second`, `inp.msec`.
+- 6-Axis IMU: `inp.pitch` (deg), `inp.roll` (deg), `inp.yaw` (gyro-integrated deg, -180..180), `inp.energy` (motion shock >= 0), `inp.qw`, `inp.qx`, `inp.qy`, `inp.qz`.
+- State flags: `inp.thumbnail` (`true` when rendering home-carousel preview card — omit tiny footer text when `true`), `inp.mirror` (bool), `inp.muted` (bool).
+
+---
+
+## 3. Exact Native API Signatures (DO NOT invent unlisted functions)
+
+### 3.1 `gfx.*` — 2D Canvas & PSRAM Frame Cache (Pixel-Sharp 2D UI & HUD)
+- `gfx.clear([hexCss])` — defaults to `"#000000"`.
+- `gfx.autoClear(enableBool)` — call `gfx.autoClear(false)` in `init()` when using `gfx.bgCache`.
+- `gfx.bgCache(intKey [, shiftDx]) -> hitBool` — if `intKey` matches the saved PSRAM 320x240 frame, blits it in `0.18 ms` and returns `true`!
+- `gfx.bgSave(intKey)` — saves current `320x240` framebuffer into PSRAM under `intKey`.
+- Primitives (pay strict attention to `fillBool` argument positions!):
+  - `gfx.line(x1, y1, x2, y2, hexCss [, lineWidth, alpha])` — tip: snap vertical/horizontal 1px lines to `math.floor(x) + 0.5` for razor-sharp OLED lines.
+  - `gfx.rect(x, y, w, h [, fillBool, hexCss, alpha])` — arg 5 is `fillBool` (`true`=fill, `false`=stroke).
+  - `gfx.roundRect(x, y, w, h [, radius, fillBool, hexCss, alpha])` — arg 6 is `fillBool`!
+  - `gfx.circle(x, y, r [, fillBool, hexCss, lineWidth, alpha])` — arg 4 is `fillBool`, arg 6 is `lineWidth`, arg 7 is `alpha`!
+  - `gfx.arc(x, y, r, startRad, endRad [, hexCss, lineWidth, alpha, ccwBool])`
+  - `gfx.ellipse(x, y, rx, ry [, rotRad, fillBool, hexCss, lineWidth, alpha])`
+  - `gfx.poly(flatXYTable, fillBool, closedBool, hexCss [, lineWidth, alpha])` — `flatXYTable = {x1,y1, x2,y2, ...}`.
+  - `gfx.glowDot(x, y, r, hexCss [, alpha])`
+  - `gfx.dash(onPx, offPx)` — set dashed stroke (pass `gfx.dash(0, 0)` to reset solid). Note: takes TWO numbers, NOT a table!
+- Vector Paths & Gradients:
+  - `gfx.beginPath()`, `gfx.moveTo(x, y)`, `gfx.lineTo(x, y)`, `gfx.quadTo(cpx, cpy, x, y)`, `gfx.bezierTo(cp1x, cp1y, cp2x, cp2y, x, y)`, `gfx.closePath()`
+  - `gfx.strokeStyle(hexOrGradId)`, `gfx.fillStyle(hexOrGradId)`, `gfx.lineWidth(w)`, `gfx.alpha(a)`, `gfx.stroke()`, `gfx.fill()`, `gfx.glowStroke(hexCss, lw, alpha)`
+  - `gid = gfx.linearGrad(x1, y1, x2, y2 [, {{0,"#hex1"},{1,"#hex2"}}])`, `gid = gfx.radialGrad(x0, y0, r0, x1, y1, r1 [, stops])`, `gfx.gradStop(gid, offset01, hexCss)`
+  - `gfx.save()`, `gfx.restore()`, `gfx.translate(dx, dy)`, `gfx.scale(sx, sy)`, `gfx.rotate(rad)`, `gfx.clipRect(x, y, w, h)`
+- Text (built-in CJK + ASCII sans-serif & monospace):
+  - `gfx.text(str, x, y [, fontSize, align, hexCss, alpha, maxWidth, baseline, boldOrFont])`
+    - `align`: `"left"` | `"center"` | `"right"`
+    - `baseline`: `"middle"` (default) | `"top"` | `"bottom"` | `"alphabetic"`
+    - `boldOrFont`: `true` (bold sans), `"monospace"`, `"bold monospace"`
+  - `widthPx = gfx.measureText(str [, fontSize])`
+
+### 3.2 `holo.*` — Soft-3D Volumetric Holographic Engine (`+X` right, `+Y` up, `+Z` toward viewer)
+- `holo.camera([yawDeg, pitchDeg, rollDeg, focal, dist, cx, cy, originX, pivotY])` — default `focal=380, dist=380, cx=160, cy=120`.
+- `holo.box3d(cx, cy, cz, wx, wy, wz, rxDeg, ryDeg, rzDeg, shadeHex, lightHex, edgeHex [, edgeAlpha])`
+- `holo.orb3d(cx, cy, cz, rx [, ry, rz, shadeHex, lightHex, edgeHex, ribHex, rotYDeg, rotXDeg, edgeAlpha, ribStride])`
+- `holo.ring3d(cx, cy, cz, rx [, rz, tiltXDeg, tiltYDeg, tiltZDeg, hexCss, lineWidth, alpha])`
+- `holo.loft(profiles5Table, shadeHex, lightHex, edgeHex [, ribHex, edgeAlpha, ribStride, depthBias])` — `profiles5Table = {{x,y,z,rx,ry}, ...}`.
+- `holo.tube(pts3Table, rStart, rEnd, shadeHex, lightHex, edgeHex [, ribHex, edgeAlpha, ribEvery])` — `pts3Table = {{x,y,z}, ...}`.
+- `holo.shell3d(pts3Table, shadeHex, lightHex, edgeHex [, edgeAlpha, depthBias])`
+- `holo.poly3d(pts3Table, fillHex [, fillBool, closedBool, lineWidth, alpha, depthBias, strokeHex, singlePassBool])`
+- `holo.polyline3d(pts3Table, hexCss [, lineWidth, alpha, closedBool, depthBias, singlePassBool])`
+- `holo.line3d(x1, y1, z1, x2, y2, z2, hexCss [, lineWidth, alpha, singlePassBool])`
+- `holo.dot3d(x, y, z [, radius, hexCss, alpha])`
+- `holo.pool(x, y, z, rx [, ry, tintHex, alpha, depthBias])`
+- `holo.moon(screenX, screenY [, radius, unixSec, tintHex])`
+- `sx, sy, scale, depth = holo.project(x, y, z)`
+- `rx, ry, rz = holo.quatRotate(qw, qx, qy, qz, vx, vy, vz)`
+- `holo.flush()` — **MUST call after queuing 3D primitives each frame** to depth-sort and paint!
+
+### 3.3 `net.*` — Non-Blocking Dual-Core HTTP/JSON (`Core 0` worker + PSRAM cache)
+- `body, status, loading = net.http_get(url [, ttlSec])`
+  - **URL length MUST be `< 224` chars** (`http://` or `https://`).
+  - Non-blocking: first call triggers background fetch and returns `nil, 0, true`; once complete, returns `bodyStr, 200, false` for `ttlSec` seconds.
+- `body, status, loading = net.http_post(url, reqBody [, contentType, ttlSec])`
+- `val = net.json_get(jsonStr, "a.b.0.c" [, defaultVal])`
+- `w = net.weather()` -> `{ ok, city, cond, temp, hum }`
+- `wf = net.wifi()` -> `{ enabled, connected, ip, rssi }`
+
+### 3.4 `kv.*`, `sfx.*`, `sys.*` — Storage, Audio & Power Control
+- `kv.get(key [, defaultVal])`, `kv.set(key, val)`, `kv.del(key)`, `kv.clear()`, `kv.keys()` — persistent across power-off (`/apps/<id>.kv`, max 64 keys x 256B).
+- `sfx.play("knock" | "enter" | "switch" | "warp" | "mode" | "click")`, `sfx.tone("sine" | "triangle" | "noise" | "bass" | "whistle", durMs, fStart [, fEnd, amp, delayMs])`, `sfx.stop()`
+- `sys.fps(targetFps)` — `0` = uncapped (~60 FPS); `4..15` = ultra-low-power pacing for static 2D dashboards/clocks (drops CPU to 80 MHz and skips unchanged SPI strips!).
+- `sys.budget([maxInsns])`, `sys.info()`, `sys.todo_list()`, `sys.lyric()`, `sys.album_count()`, `gfx.albumImage(idx, x, y, w, h)`
+
+---
+
+## 4. Critical Best Practices
+
+1. **2D Dashboards / Data Screens**: Prefer calm, ultra-sharp Swiss-grid 2D typography (`monospace` numbers, `0.5px`-aligned hairlines, `gfx.bgCache(cacheKey)` + `gfx.bgSave(cacheKey)` + `sys.fps(4)`) without unnecessary animations when the user asks for a clean 2D display.
+2. **3D IMU Attitude (Avoid 6-Axis Gyro Drift!)**: Never compute `inp.yaw - bootYaw` (MPU6050 has no magnetometer, so absolute yaw drifts and desk placement varies). Instead, integrate frame delta `dYaw = wrap180(inp.yaw - prevYaw)` when `abs(dYaw)/dt > 3.5`, hold for `0.35s`, and decay `targetYaw = targetYaw * math.exp(-dt * 2.8)` smoothly back to `0°`; adapt `deskPitch`/`deskRoll` when still for `> 0.7s`.

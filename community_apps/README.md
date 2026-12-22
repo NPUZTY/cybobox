@@ -22,6 +22,7 @@
 
 | 应用文件 | 桌面简称 | 画面与交互说明 | 作者 |
 | :--- | :--- | :--- | :--- |
+| [`lua_gold_kline.lua`](./lua_gold_kline.lua) | **黄金K线** | 专业纯二维实时黄金 K 线终端（上海金 `AU9999` + 伦敦金 `XAUUSD` 实时联网行情 · 24 根空心阳线/实心阴线 · `MA5/MA12` 均线 · 成交量副图 · 4FPS 超低功耗静态帧缓存）。**1敲** 切红绿/私行黑金配色 · **单击** 切沪金/伦敦金 · **双击/左右倾** 切 15分/1小时/日K/5分 | `@NPUZTY` |
 | [`lua_solar_orrery.lua`](./lua_solar_orrery.lua) | **星轨仪** | 3D 全息太阳系行星仪（恒星 + 3 颗带卫星/星环的公转行星 + 六轴体感倾角视差）。**1敲** 引力脉冲加速 · **2敲** 切换俯视/平视观测角 · **3敲** 切换星系配色 | `@NPUZTY` |
 | [`../firmware/src/examples/hello_cube.lua`](../firmware/src/examples/hello_cube.lua) | **全息魔方** | 50 行极简入门示例：陀螺仪视角联动立体发光方体与轨道环 | `@NPUZTY` |
 | [`../firmware/src/examples/flora.lua`](../firmware/src/examples/flora.lua) | **赛博养花** | 完整旗舰级奇异发光植物生态箱 Lua 实现（支持独立安装或热覆盖内置槽位） | `@NPUZTY` |

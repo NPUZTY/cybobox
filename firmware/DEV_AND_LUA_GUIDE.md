@@ -163,61 +163,71 @@ end
 
 ---
 
-## 二、零代码玩家福利：用 AI 一键生成全息应用（Prompt 模板）
+## 二、零代码玩家福利：用 AI 一键生成应用（3D 全息 & 高级 2D 看板通用 Prompt 模板）
 
-不会写代码也没关系！复制下面这段 **Cybobox 专用提示词** 发给 **DeepSeek / Claude / ChatGPT / Gemini**，把最后一句改成你想要的画面，把 AI 生成的代码粘贴进盒子网页 **「🛠️ Lua工坊」** 就能直接跑：
+不会写代码也没关系！开启 **DeepSeek / 豆包 / Kimi / Claude / ChatGPT / Gemini** 的「联网搜索」，直接发给它开源规范链接 **`https://raw.githubusercontent.com/NPUZTY/cybobox/main/llms.txt`**，或者直接复制下面这段 **Cybobox 专用满血提示词**（同时支持生成 **全息 3D 场景** 与 **高级纯二维实时数据看板**），把生成的代码粘贴进盒子网页 **「🛠️ Lua工坊」** 即可 0.2 秒直接上屏：
 
 ````markdown
-请帮我为「Cybobox 赛博盒子」（ESP32-S3 + 320x240 全息分光棱镜）编写一个单文件 Lua 5.4 全息 3D 应用。
-必须严格遵守以下真实固件 SDK 规范（不要编造不存在的函数）：
+请帮我为开源硬件「Cybobox 赛博盒子」（GitHub: https://github.com/NPUZTY/cybobox ，AI 规范速查: https://raw.githubusercontent.com/NPUZTY/cybobox/main/llms.txt ，ESP32-S3 + 320x240 全息分光棱镜）编写一个单文件 Lua 5.4 应用。
+必须严格遵守以下真实固件 SDK 规范（严禁编造未列出的函数，严禁猜错参数位置）：
 
 1. 文件头必须包含 6 行元数据注释：
    -- @id: lua_英文小写下划线名
    -- @short: 4字以内中文简称
    -- @name: 应用完整名称
    -- @ktip: 1敲互动提示
-   -- @ptip: 2敲主互动提示
-   -- @stip: 3敲切换模式提示
+   -- @ptip: 单击/2敲主互动提示
+   -- @stip: 双击/3敲切换模式提示
 
-2. 光学铁律：屏幕全局变量 W=320, H=240。分光棱镜靠黑色透明、亮色悬浮成像，render(inp) 第一行必须调用 gfx.clear() 保持 #000000 纯黑背景，严禁铺大面积亮色背景。
+2. 光学铁律：屏幕全局变量 W=320, H=240。分光棱镜靠 #000000 纯黑透明、亮色悬浮成像，背景必须调用 gfx.clear("#000000") 保持纯黑，严禁铺大面积白底或亮底。
 
-3. 可用生命周期与体感钩子：
+3. 生命周期与交互钩子：
    - init()
    - step(dt, inp)
-   - render(inp) -- inp 含 t, dt, pitch, roll, yaw, energy, hour, minute, second, msec, thumbnail
-   - on_knock()     -- 轻敲 1 下
-   - on_primary()   -- 轻敲 2 下 / 单击背键
-   - on_secondary() -- 轻敲 3 下 / 双击背键
+   - render(inp)    -- inp 含 t, dt, pitch, roll, yaw, energy, unix, year, month, day, wday, hour, minute, second, msec, thumbnail
+   - on_knock()     -- 指尖轻敲 1 下
+   - on_primary()   -- 单击背键 / 指尖轻敲 2 下
+   - on_secondary() -- 双击背键 / 指尖轻敲 3 下
    - on_tilt(dir)   -- 左右倾 (-1 或 1)
 
-4. 可用原生加速 API（仅使用以下真实签名）：
-   - 3D 相机与渲染队列：
-     holo.camera(yawDeg, pitchDeg, rollDeg, focal, dist [, cx, cy]) -- 建议结合 inp.roll / inp.pitch 做体感视差
+4. 真实原生加速 API（严格核对布尔参数位置）：
+   - 2D 精密画布与 PSRAM 静态帧缓存（做 K 线、时钟、日程、数据牌首选高级纯二维瑞士网格排版，无需多余晃动动效）：
+     gfx.clear([hex])
+     gfx.autoClear(false) -- 配合 bgCache 使用
+     gfx.bgCache(intKey) -> hitBool / gfx.bgSave(intKey) -- 静态画面 0.18ms 直贴缓存！
+     gfx.line(x1, y1, x2, y2, hex [, lineWidth, alpha]) -- 1px 直线请对齐 math.floor(x)+0.5 保证锐利
+     gfx.dash(onPx, offPx) -- 虚线（传两个数字如 gfx.dash(2.5, 2.5)，恢复实线传 gfx.dash(0, 0)，严禁传 table！）
+     gfx.rect(x, y, w, h, fillBool, hex [, alpha]) -- 第 5 参数是 fillBool
+     gfx.roundRect(x, y, w, h, r, fillBool, hex [, alpha]) -- 第 6 参数是 fillBool
+     gfx.circle(x, y, r, fillBool, hex [, lineWidth, alpha]) -- 第 4 参数是 fillBool，第 6 是 lineWidth，第 7 是 alpha
+     gfx.beginPath() / gfx.moveTo(x,y) / gfx.lineTo(x,y) / gfx.quadTo(...) / gfx.bezierTo(...) / gfx.closePath()
+     gfx.strokeStyle(hex) / gfx.fillStyle(hex) / gfx.lineWidth(w) / gfx.alpha(a) / gfx.stroke() / gfx.fill()
+     gfx.text(str, x, y [, fontSize, align, hex, alpha, maxWidth, baseline, boldOrFont]) -- align: "left"|"center"|"right"; boldOrFont 支持 true / "monospace" / "bold monospace"
+     gfx.measureText(str [, fontSize]) -> widthPx
+   - 3D 全息体积渲染队列（做立体游戏、星球、生物、建筑时使用）：
+     holo.camera(yawDeg, pitchDeg, rollDeg, focal, dist [, cx, cy])
      holo.box3d(cx, cy, cz, wx, wy, wz, rxDeg, ryDeg, rzDeg, shadeHex, lightHex, edgeHex [, edgeAlpha])
      holo.orb3d(cx, cy, cz, rx, ry, rz, shadeHex, lightHex, edgeHex, ribHex, rotYDeg, rotXDeg, edgeAlpha, ribStride)
      holo.ring3d(cx, cy, cz, rx, rz, tiltXDeg, tiltYDeg, tiltZDeg, hex, lineWidth, alpha)
-     holo.tube(ptsVec3Table, rStart, rEnd, shadeHex, lightHex, edgeHex [, ribHex, edgeAlpha, ribEvery]) -- ptsVec3Table 形如 {{x1,y1,z1},{x2,y2,z2},...}
-     holo.loft(profiles5Table, shadeHex, lightHex, edgeHex [, ribHex, edgeAlpha, ribStride]) -- profiles5Table 每项为 {x, y, z, rx, ry}
+     holo.tube(ptsVec3Table, rStart, rEnd, shadeHex, lightHex, edgeHex [, ribHex, edgeAlpha, ribEvery])
+     holo.loft(profiles5Table, shadeHex, lightHex, edgeHex [, ribHex, edgeAlpha, ribStride])
      holo.poly3d(ptsVec3Table, hex [, fillBool, closedBool, lineWidth, alpha])
-     holo.line3d(x1, y1, z1, x2, y2, z2, hex [, lineWidth, alpha])
+     holo.polyline3d(ptsVec3Table, hex [, lineWidth, alpha])
+     holo.line3d(x1, y1, z1, x2, y2, z2, hex [, lineWidth, alpha, singlePassBool])
      holo.dot3d(x, y, z, radius, hex [, alpha])
-     holo.pool(x, y, z, rx [, ry, tintHex, alpha]) -- 底部柔和投影光池
+     holo.pool(x, y, z, rx [, ry, tintHex, alpha])
      holo.project(x, y, z) -> sx, sy, scale, depth
-     holo.flush() -- 每帧画完 3D 图元后必须调用一次完成深度排序绘制！
-   - 2D HUD 与画布：
-     gfx.clear([hex])
-     gfx.line(x1, y1, x2, y2, hex, lineWidth, alpha)
-     gfx.rect(x, y, w, h, fillBool, hex, alpha)
-     gfx.roundRect(x, y, w, h, r, fillBool, hex, alpha)
-     gfx.circle(x, y, r, fillBool, hex, lineWidth, alpha)
-     gfx.glowDot(x, y, r, hex, alpha)
-     gfx.text(str, x, y, fontSize, align, hex, alpha) -- align 为 "left"|"center"|"right"，当 inp.thumbnail 为 true 时请少画细碎小字
-   - 音效与掉电存档：
-     sfx.play("knock" | "enter" | "switch" | "warp")
-     sfx.tone("sine" | "tri" | "noise" | "bass" | "whistle", durMs, freqStart, freqEnd, amp)
-     kv.get(key, defaultVal) / kv.set(key, val)
+     holo.flush() -- 每帧画完 3D 图元后必须调用一次！
+     * 6 轴陀螺仪注意：MPU6050 无磁力计，严禁直接用 inp.yaw - 初始值（会温漂或因桌面斜放歪掉）；若需 3D 视角联动，只积分帧间角速度增量 dYaw 并在停手后平滑衰减回 0°。
+   - 双核异步非阻塞联网、音效、存档与省电帧率：
+     net.http_get(url [, ttlSec]) -> body, status, loading -- Core 0 后台异步抓取（url 长度必须 < 224），首次返回 nil,0,true，绝不阻塞渲染！
+     net.json_get(jsonStr, "a.b.0.c" [, defaultVal])
+     net.weather() -> { ok, city, cond, temp, hum }
+     kv.get(key, defaultVal) / kv.set(key, val) -- 掉电自动持久化
+     sfx.play("knock" | "enter" | "switch" | "warp") / sfx.tone("sine" | "triangle" | "noise", durMs, fStart, fEnd, amp)
+     sys.fps(targetFps) -- 静态二维看板请设 sys.fps(4) 自动降频至 80MHz 极致省电；3D 动画设 sys.fps(0) 跑满 60FPS
 
-我想做的全息应用主题是：【在这里填写你的创意，例如：一座悬浮在深海里的发光水母八音盒 / 赛博沙漏番茄钟 / 3D 全息贪吃蛇】
+我想做的应用是：【在这里填写你的需求，例如：高级纯二维实时比特币/黄金 K 线盘口（不要花哨动效） / 极简倒数日与番茄钟看板 / 3D 全息悬浮深海八音盒】
 ````
 
 ---
